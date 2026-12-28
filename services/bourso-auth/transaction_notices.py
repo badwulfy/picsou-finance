@@ -82,6 +82,9 @@ def parse_notice_list(html: str) -> tuple[list[dict[str, str]], str | None]:
         # document; an explicit range error still fails closed.
         if "intervalle de recherche est trop" in html.casefold():
             raise AccountsFormatError(FORMAT_CHANGED, "Notice list date window was refused")
+        # An error or maintenance page must not read as "no document".
+        if "FiltersTradingAccountDocumentsType" not in html:
+            raise AccountsFormatError(FORMAT_CHANGED, "Documents page was not the documents search")
         return [], None
 
     rows: list[dict[str, str]] = []
@@ -116,12 +119,9 @@ def _years_ago(day: date, years: int) -> date:
     return date(year, day.month, min(day.day, last_day))
 
 
-def history_windows(today: date, since: date | None = None) -> list[tuple[date, date]]:
-    """Non-overlapping windows covering the last five years, or from `since`."""
-    floor = _years_ago(today, HISTORY_YEARS)
-    start = max(floor, since) if since is not None else floor
-    if start > today:
-        return []
+def history_windows(today: date) -> list[tuple[date, date]]:
+    """Non-overlapping windows covering the last five years."""
+    start = _years_ago(today, HISTORY_YEARS)
     windows: list[tuple[date, date]] = []
     step = timedelta(days=HISTORY_WINDOW_DAYS - 1)
     while start <= today:
@@ -545,32 +545,6 @@ def _parse_notice_date(raw: str) -> date:
         return date(year, month, day)
     except ValueError as exc:
         raise AccountsFormatError(FORMAT_CHANGED, "Notice carried an invalid execution date") from exc
-
-
-_DIAGNOSTIC_KEYWORDS = (
-    "ACHAT", "VENTE", "VERSEMENT", "RETRAIT", "SOUSCRIPTION", "RACHAT",
-    "ARBITRAGE", "DIVIDENDE", "COUPON", "INTERET", "FRAIS", "TAXE", "TTF",
-    "OPERATION", "AVIS", "BOURSE", "PEA", "TITRES", "ESPECES", "COMPTANT",
-    "REMBOURSEMENT", "TRANSFERT", "MOUVEMENT", "CREDIT", "DEBIT", "ORDRE",
-    "EXECUTION", "NEGOCIATION", "ECHANGE", "ATTRIBUTION", "LIQUIDATION",
-    "MONTANT", "COMMISSION", "NET", "BRUT", "DEVISE", "DEVIS", "CONTRE",
-    "VALEUR", "COURS", "CHANGE", "TAUX", "TOTAL",
-)
-
-
-def notice_keyword_lines(raw_lines: list[str], limit: int = 12) -> list[str]:
-    """Safe labels for a rejected notice: financial keywords, no numbers."""
-    matches: list[str] = []
-    for raw in raw_lines:
-        cleaned = _token_text(raw)
-        if not cleaned or len(cleaned) > 80 or any(ch.isdigit() for ch in cleaned):
-            continue
-        upper = cleaned.upper()
-        if any(keyword in upper for keyword in _DIAGNOSTIC_KEYWORDS):
-            matches.append(cleaned[:80])
-            if len(matches) >= limit:
-                break
-    return matches
 
 
 def parse_notice_lines(raw_lines: list[str]) -> dict[str, Any]:

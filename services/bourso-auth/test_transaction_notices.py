@@ -162,7 +162,10 @@ class NoticeListTest(TestCase):
                 '<td class="documents__name">Avis d\'opérés</td>'
                 '<td class="documents__date">10/03/2026</td></tr></tbody></table>'
             )
-        self.assertEqual(parse_notice_list("<html><body>no document</body></html>"), ([], None))
+        search = '<form><input name="FiltersTradingAccountDocumentsType[fromDate]"></form>'
+        self.assertEqual(parse_notice_list(search), ([], None))
+        with self.assertRaisesRegex(Exception, "not the documents search"):
+            parse_notice_list("<html>temporary error</html>")
         with self.assertRaisesRegex(Exception, "date window was refused"):
             parse_notice_list("<html>Votre intervalle de recherche est trop étendu.</html>")
 
@@ -290,17 +293,13 @@ class NoticeCacheTest(unittest.IsolatedAsyncioTestCase):
         _NOTICE_CACHE.clear()
         today = date(2026, 12, 27)
         first_from = history_windows(today)[0][0].strftime("%d/%m/%Y")
-        recent_from = (date(2026, 3, 10) - timedelta(days=7)).strftime("%d/%m/%Y")
         pdf_requests = []
         list_requests = []
 
         def handler(request):
             if request.url.path == "/documents/bourse/":
                 list_requests.append(request)
-                if request.url.params.get("FiltersTradingAccountDocumentsType[fromDate]") in {
-                    first_from,
-                    recent_from,
-                }:
+                if request.url.params.get("FiltersTradingAccountDocumentsType[fromDate]") == first_from:
                     return httpx.Response(
                         200,
                         text=documents_page(
@@ -322,22 +321,18 @@ class NoticeCacheTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first, second)
         self.assertEqual(len(pdf_requests), 1)
         self.assertEqual(first_list_count, len(history_windows(today)))
-        self.assertEqual(len(list_requests) - first_list_count, 1)
+        self.assertEqual(len(list_requests), 2 * first_list_count)
 
     async def test_a_new_notice_downloads_only_the_new_document(self):
         _NOTICE_CACHE.clear()
         today = date(2026, 12, 27)
         first_from = history_windows(today)[0][0].strftime("%d/%m/%Y")
-        recent_from = (date(2026, 3, 10) - timedelta(days=7)).strftime("%d/%m/%Y")
         pdf_requests = []
         rows = [("Avis d'opérés (FONDS EXEMPLE)", "10/03/2026", NOTICE_HREF)]
 
         def handler(request):
             if request.url.path == "/documents/bourse/":
-                if request.url.params.get("FiltersTradingAccountDocumentsType[fromDate]") in {
-                    first_from,
-                    recent_from,
-                }:
+                if request.url.params.get("FiltersTradingAccountDocumentsType[fromDate]") == first_from:
                     return httpx.Response(200, text=documents_page(rows))
                 return httpx.Response(200, text=EMPTY_DOCUMENTS_HTML)
             if request.url.path == "/services/api/files/transaction-notice-document.phtml":

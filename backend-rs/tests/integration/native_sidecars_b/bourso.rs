@@ -3600,7 +3600,11 @@ fn transaction_notice_parser_reads_a_synthetic_notice_and_refuses_other_shapes()
     );
     assert!(parse_transaction_notice(b"<html>not a pdf</html>").is_err());
 
-    let no_table = parse_notice_list("<html>no document</html>").unwrap();
+    assert!(parse_notice_list("<html>temporary error</html>").is_err());
+    let no_table = parse_notice_list(
+        r#"<form><input name="FiltersTradingAccountDocumentsType[fromDate]"></form>"#,
+    )
+    .unwrap();
     assert!(no_table.0.is_empty());
     assert!(no_table.1.is_none());
     assert!(
@@ -3724,4 +3728,32 @@ async fn unreadable_notice_history_warns_without_dropping_the_pea() {
     assert_eq!(pea["transactionWarning"], "TRANSACTIONS_UNAVAILABLE");
     assert_eq!(pea["positions"].as_array().unwrap().len(), 1);
     assert!(pea["transactions"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_outage_on_the_documents_keeps_the_balances() {
+    let server = MockServer::start().await;
+    mount_standard_accounts(&server, DASHBOARD_HTML, default_trading_summary()).await;
+    Mock::given(method("GET"))
+        .and(path("/documents/bourse/"))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let response = bourso_for_server(&server)
+        .call(
+            Method::POST,
+            "/accounts",
+            Some(json!({ "sessionState": valid_session_state("127.0.0.1") })),
+        )
+        .await
+        .unwrap();
+    let pea = response["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["type"] == json!("PEA"))
+        .expect("the PEA");
+    assert_eq!(pea["transactionWarning"], json!("TRANSACTIONS_UNAVAILABLE"));
+    assert!(!pea["balanceEur"].is_null());
 }

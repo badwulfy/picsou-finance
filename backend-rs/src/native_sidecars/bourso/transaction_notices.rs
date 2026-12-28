@@ -134,6 +134,13 @@ pub fn parse_notice_list(html: &str) -> Result<(Vec<NoticeRow>, Option<String>),
                 "Notice list date window was refused",
             ));
         }
+        // An error or maintenance page must not read as "no document".
+        if !html.contains("FiltersTradingAccountDocumentsType") {
+            return Err(NoticeError::new(
+                FORMAT_CHANGED,
+                "Documents page was not the documents search",
+            ));
+        }
         return Ok((Vec::new(), None));
     }
     if ROW_RE.find_iter(html).count() != ANY_ROW_RE.find_iter(html).count() {
@@ -170,21 +177,10 @@ pub fn parse_notice_list(html: &str) -> Result<(Vec<NoticeRow>, Option<String>),
 }
 
 pub fn history_windows(today: NaiveDate) -> Vec<(NaiveDate, NaiveDate)> {
-    history_windows_since(today, None)
-}
-
-pub fn history_windows_since(
-    today: NaiveDate,
-    since: Option<NaiveDate>,
-) -> Vec<(NaiveDate, NaiveDate)> {
     let Some(floor) = today.checked_sub_months(Months::new(HISTORY_YEARS * 12)) else {
         return Vec::new();
     };
-    let start = since.map_or(floor, |since| since.max(floor));
-    if start > today {
-        return Vec::new();
-    }
-    let mut start = start;
+    let mut start = floor;
     let mut windows = Vec::new();
     let step = Days::new(HISTORY_WINDOW_DAYS - 1);
     while start <= today {
@@ -970,65 +966,6 @@ fn parse_notice_date(raw: &str) -> Result<NaiveDate, NoticeError> {
     };
     NaiveDate::from_ymd_opt(year, month, day)
         .ok_or_else(|| NoticeError::new(FORMAT_CHANGED, "Notice carried an invalid execution date"))
-}
-
-const DIAGNOSTIC_KEYWORDS: [&str; 31] = [
-    "ACHAT",
-    "VENTE",
-    "VERSEMENT",
-    "RETRAIT",
-    "SOUSCRIPTION",
-    "RACHAT",
-    "ARBITRAGE",
-    "DIVIDENDE",
-    "COUPON",
-    "INTERET",
-    "FRAIS",
-    "TAXE",
-    "OPERATION",
-    "AVIS",
-    "BOURSE",
-    "PEA",
-    "TITRES",
-    "ESPECES",
-    "COMPTANT",
-    "REMBOURSEMENT",
-    "TRANSFERT",
-    "MOUVEMENT",
-    "CREDIT",
-    "DEBIT",
-    "ORDRE",
-    "EXECUTION",
-    "NEGOCIATION",
-    "ECHANGE",
-    "ATTRIBUTION",
-    "LIQUIDATION",
-    "COURS",
-];
-
-/// Safe labels for a rejected notice: financial keywords, no numbers.
-pub fn notice_keyword_lines(raw_lines: &[String], limit: usize) -> Vec<String> {
-    let mut matches = Vec::new();
-    for raw in raw_lines {
-        let cleaned = token_text(raw);
-        if cleaned.is_empty()
-            || cleaned.chars().count() > 80
-            || cleaned.chars().any(|ch| ch.is_ascii_digit())
-        {
-            continue;
-        }
-        let upper = cleaned.to_uppercase();
-        if DIAGNOSTIC_KEYWORDS
-            .iter()
-            .any(|keyword| upper.contains(keyword))
-        {
-            matches.push(cleaned.chars().take(80).collect());
-            if matches.len() >= limit {
-                break;
-            }
-        }
-    }
-    matches
 }
 
 pub fn parse_notice_lines(raw_lines: &[String]) -> Result<NoticeOperation, NoticeError> {

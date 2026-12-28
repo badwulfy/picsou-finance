@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Days, NaiveDate, TimeDelta, Utc};
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use futures::StreamExt;
 use http::{Method, StatusCode};
 use regex::Regex;
@@ -32,8 +32,8 @@ use self::accounts_parser::{
 use self::cookies::SessionCookieJar;
 use self::html::html_unescape;
 use self::transaction_notices::{
-    NoticeOperation, extract_pdf_lines, fingerprint_notices, history_windows_since,
-    is_notice_document_link_on, notice_keyword_lines, parse_notice_list, parse_transaction_notice,
+    NoticeOperation, fingerprint_notices, history_windows, is_notice_document_link_on,
+    parse_notice_list, parse_transaction_notice,
 };
 use self::virtual_pad::{encode_password, extract_challenge, parse_virtual_pad};
 use crate::clock::{Clock, SystemClock};
@@ -788,7 +788,19 @@ fn notice_continuation(raw: &str, base_url: &str) -> Option<(Url, String)> {
 
 // ─── NativeBourso sidecar ───────────────────────────────────────────────────
 
-type NoticeCache = Arc<Mutex<HashMap<String, HashMap<String, Vec<NoticeOperation>>>>>;
+/// An account's parsed notices: for each `date|title` row, how many documents it listed and
+/// what each position read.
+type NoticeCache =
+    Arc<Mutex<HashMap<String, HashMap<String, (usize, HashMap<usize, NoticeOperation>)>>>>;
+
+/// A download that failed for any other reason than the session or an outage is a page change.
+fn unreadable_document(err: NativeError) -> NativeError {
+    if err.status == StatusCode::UNAUTHORIZED || err.detail == "UPSTREAM_UNAVAILABLE" {
+        err
+    } else {
+        NativeError::new(StatusCode::BAD_GATEWAY, FORMAT_CHANGED)
+    }
+}
 
 #[derive(Clone)]
 pub struct NativeBourso {
@@ -1806,6 +1818,35 @@ impl NativeBourso {
         Ok(bytes.to_vec())
     }
 
+    /// Where each listed document is cached, and what is cached there. A row whose document
+    /// count changed starts over, since positions may have moved.
+    async fn cache_slots(
+        &self,
+        account_id: &str,
+        keys: &[String],
+    ) -> Vec<(String, usize, Option<NoticeOperation>)> {
+        let mut cache = self.notice_cache.lock().await;
+        if cache.len() >= MAX_NOTICE_CACHE_ACCOUNTS
+            && !cache.contains_key(account_id)
+            && let Some(first) = cache.keys().next().cloned()
+        {
+            cache.remove(&first);
+        }
+        let rows = cache.entry(account_id.to_owned()).or_default();
+        keys.iter()
+            .enumerate()
+            .map(|(index, key)| {
+                let count = keys.iter().filter(|other| *other == key).count();
+                let position = keys[..index].iter().filter(|other| *other == key).count();
+                if rows.get(key).is_none_or(|(cached, _)| *cached != count) {
+                    rows.insert(key.clone(), (count, HashMap::new()));
+                }
+                let cached = rows.get(key).and_then(|(_, items)| items.get(&position));
+                (key.clone(), position, cached.cloned())
+            })
+            .collect()
+    }
+
     async fn fetch_security_notices(
         &self,
         session: &SessionClient,
@@ -1815,25 +1856,10 @@ impl NativeBourso {
         let today = today
             .or(self.config.today_override)
             .unwrap_or_else(|| civil_today(SystemClock.now(), self.config.zone));
-        let cached: HashMap<String, Vec<NoticeOperation>> = self
-            .notice_cache
-            .lock()
-            .await
-            .get(account_id)
-            .cloned()
-            .unwrap_or_default();
-        let latest = cached
-            .keys()
-            .filter_map(|key| {
-                key.split_once('|')
-                    .and_then(|(day, _)| day.parse::<NaiveDate>().ok())
-            })
-            .max();
-        let since = latest.and_then(|day| day.checked_sub_days(Days::new(7)));
         let mut documents: Vec<transaction_notices::NoticeRow> = Vec::new();
         let mut seen_keys: HashSet<String> = HashSet::new();
         let mut pages = 0usize;
-        for (from_date, to_date) in history_windows_since(today, since) {
+        for (from_date, to_date) in history_windows(today) {
             pages += 1;
             if pages > MAX_NOTICE_PAGES {
                 return Err(NativeError::new(StatusCode::BAD_GATEWAY, INCOMPLETE));
@@ -1862,95 +1888,57 @@ impl NativeBourso {
         if documents.is_empty() {
             return Ok(Vec::new());
         }
-        let row_key = |row: &transaction_notices::NoticeRow| format!("{}|{}", row.date, row.title);
-        let mut counts: HashMap<String, usize> = HashMap::new();
-        for row in &documents {
-            *counts.entry(row_key(row)).or_insert(0) += 1;
-        }
-        let reuse_keys: HashSet<String> = counts
+        let keys: Vec<String> = documents
             .iter()
-            .filter(|(key, count)| cached.get(*key).is_some_and(|items| items.len() == **count))
-            .map(|(key, _)| key.clone())
+            .map(|row| format!("{}|{}", row.date, row.title))
             .collect();
-        let mut parsed: Vec<Option<NoticeOperation>> = vec![None; documents.len()];
-        let mut occurrence: HashMap<String, usize> = HashMap::new();
-        let mut downloads: Vec<(usize, String)> = Vec::new();
-        for (index, row) in documents.iter().enumerate() {
-            let key = row_key(row);
-            let position = *occurrence.get(&key).unwrap_or(&0);
-            occurrence.insert(key.clone(), position + 1);
-            if reuse_keys.contains(&key)
-                && let Some(item) = cached.get(&key).and_then(|items| items.get(position))
-            {
-                parsed[index] = Some(item.clone());
-                continue;
-            }
-            downloads.push((index, row.href.clone()));
-        }
+        let slots = self.cache_slots(account_id, &keys).await;
+        let downloads: Vec<(String, usize, String)> = documents
+            .iter()
+            .zip(&slots)
+            .filter(|(_, (_, _, cached))| cached.is_none())
+            .map(|(row, (key, position, _))| (key.clone(), *position, row.href.clone()))
+            .collect();
         let downloaded_count = downloads.len();
-        let downloaded =
-            futures::stream::iter(downloads.into_iter().map(|(index, href)| async move {
-                let result = self.fetch_notice_pdf(session, &href).await;
-                (index, result)
-            }))
-            .buffer_unordered(NOTICE_DOWNLOAD_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await;
-        for (index, result) in downloaded {
-            match result {
-                Ok(pdf) => match parse_transaction_notice(&pdf) {
-                    Ok(notice) => parsed[index] = Some(notice),
-                    Err(err) => {
-                        tracing::warn!(
-                            "BoursoBank securities notice rejected ({}: {})",
-                            err.code,
-                            err.message
-                        );
-                        if let Ok(lines) = extract_pdf_lines(&pdf) {
-                            let keywords = notice_keyword_lines(&lines, 12);
-                            if !keywords.is_empty() {
-                                tracing::warn!(
-                                    "BoursoBank securities notice keywords: {}",
-                                    keywords.join(" | ")
-                                );
-                            }
-                        }
-                        return Err(NativeError::new(StatusCode::BAD_GATEWAY, err.code));
-                    }
-                },
-                Err(err)
-                    if err.status == StatusCode::UNAUTHORIZED
-                        || err.detail == "UPSTREAM_UNAVAILABLE" =>
+        // Cached one by one: a read cut short by a failure or the deadline resumes.
+        let results = futures::stream::iter(downloads.into_iter().map(
+            |(key, position, href)| async move {
+                let pdf = self
+                    .fetch_notice_pdf(session, &href)
+                    .await
+                    .map_err(unreadable_document)?;
+                let notice = parse_transaction_notice(&pdf).map_err(|err| {
+                    tracing::warn!(
+                        "BoursoBank securities notice rejected ({}: {})",
+                        err.code,
+                        err.message
+                    );
+                    NativeError::new(StatusCode::BAD_GATEWAY, err.code)
+                })?;
+                if let Some((_, items)) = self
+                    .notice_cache
+                    .lock()
+                    .await
+                    .get_mut(account_id)
+                    .and_then(|rows| rows.get_mut(&key))
                 {
-                    return Err(err);
+                    items.insert(position, notice.clone());
                 }
-                Err(_) => {
-                    return Err(NativeError::new(StatusCode::BAD_GATEWAY, FORMAT_CHANGED));
-                }
-            }
+                Ok::<_, NativeError>((key, position, notice))
+            },
+        ))
+        .buffer_unordered(NOTICE_DOWNLOAD_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+        let mut read: HashMap<(String, usize), NoticeOperation> = HashMap::new();
+        for result in results {
+            let (key, position, notice) = result?;
+            read.insert((key, position), notice);
         }
-        let mut account_cache: HashMap<String, Vec<NoticeOperation>> = HashMap::new();
-        for (index, row) in documents.iter().enumerate() {
-            let key = row_key(row);
-            if reuse_keys.contains(&key) {
-                if let Some(items) = cached.get(&key) {
-                    account_cache.insert(key, items.clone());
-                }
-            } else if let Some(notice) = &parsed[index] {
-                account_cache.entry(key).or_default().push(notice.clone());
-            }
-        }
-        {
-            let mut cache = self.notice_cache.lock().await;
-            if cache.len() >= MAX_NOTICE_CACHE_ACCOUNTS
-                && !cache.contains_key(account_id)
-                && let Some(first) = cache.keys().next().cloned()
-            {
-                cache.remove(&first);
-            }
-            cache.insert(account_id.to_owned(), account_cache);
-        }
-        let notices = parsed.into_iter().flatten().collect::<Vec<_>>();
+        let notices: Vec<_> = slots
+            .into_iter()
+            .filter_map(|(key, position, cached)| cached.or_else(|| read.remove(&(key, position))))
+            .collect();
         tracing::info!(
             "BoursoBank securities history: {} notice(s) read ({} downloaded, {} cached, {} page(s))",
             notices.len(),
@@ -1989,12 +1977,7 @@ impl NativeBourso {
                 entry.transactions = transactions;
                 Ok(())
             }
-            Err(err)
-                if err.status == StatusCode::UNAUTHORIZED
-                    || err.detail == "UPSTREAM_UNAVAILABLE" =>
-            {
-                Err(err)
-            }
+            Err(err) if err.status == StatusCode::UNAUTHORIZED => Err(err),
             Err(err) => {
                 let warning = if err.detail == INCOMPLETE {
                     "TRANSACTIONS_INCOMPLETE"

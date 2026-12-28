@@ -589,11 +589,12 @@ Each document is a PDF notice for one executed order; the documents page at
   search wider than two years), follows `/feature-redirect` pagination only on
   the expected origin, and refuses a repeated continuation key or a cap overrun
   with `TRANSACTIONS_INCOMPLETE`. A history over 500 notices is also incomplete.
-- The first sync scans the five-year history in 700-day windows. After that,
-  the sidecar keeps the parsed notices per account and `date|title` row and
-  only re-reads the window starting seven days before the latest cached notice,
-  so an unchanged history costs one list request and no PDF download. A new or
-  changed row is downloaded and parsed, and the cache is bounded to 64 accounts.
+- Every sync lists the whole five years in 700-day windows. The sidecar keeps
+  each parsed notice per account and `date|title` row as soon as it is read, so
+  an unchanged history costs no PDF download until the process restarts, and a
+  read cut short resumes. The cache is bounded to 64 accounts.
+- A page without the documents table counts as an empty window only if it holds
+  the documents search form; any other page is refused.
 - Each PDF is parsed in the sidecar without a PDF library: the ToUnicode CMap of
   the text font maps the CID bytes to text, and the notice must carry the
   expected execution table and amount footer. Only `ACHAT COMPTANT` and
@@ -602,7 +603,7 @@ Each document is a PDF notice for one executed order; the documents page at
   and fees, and the ISIN shape. An unknown operation, a changed layout or a
   failed download leaves the account's securities history empty with
   `TRANSACTIONS_UNAVAILABLE` (or `TRANSACTIONS_INCOMPLETE` at a cap); balances
-  and holdings still sync.
+  and holdings still sync, also when BoursoBank answers 429 or 5xx on documents.
 - A notice becomes one signed transaction: `BUY` has a negative net amount and
   `SELL` a positive one, with `quantity`, `unitPrice`, `fees` (commission + fees),
   `isin`, instrument label and the raw operation label. Its stable identifier is

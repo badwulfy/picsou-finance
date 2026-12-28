@@ -57,11 +57,9 @@ from accounts_parser import (
     parse_trading_summary,
 )
 from transaction_notices import (
-    extract_pdf_lines,
     fingerprint_notices,
     history_windows,
     is_notice_document_link,
-    notice_keyword_lines,
     parse_notice_list,
     parse_transaction_notice,
 )
@@ -109,7 +107,7 @@ MAX_NOTICES = 500
 NOTICE_DOWNLOAD_CONCURRENCY = 4
 # Parsed notices kept per account until its sidecar process restarts: a sync
 # whose documents list is unchanged downloads no PDF again.
-_NOTICE_CACHE: dict[str, dict[str, list[dict[str, Any]]]] = {}
+_NOTICE_CACHE: dict[str, dict[str, tuple[int, dict[int, Any]]]] = {}
 _MAX_NOTICE_CACHE_ACCOUNTS = 64
 DOCUMENTS_PATH = "/documents/bourse/"
 NOTICE_DOCUMENT_TYPES = ("FAM_PEA", "FAM_AO")
@@ -845,6 +843,18 @@ def _notice_continuation_key(next_url: str) -> str:
     return keys[0]
 
 
+def _cache_slots(account_id: str, keys: list[str]) -> list[tuple[dict[int, Any], int]]:
+    """Where each listed document is cached: its `date|title` row and position. A
+    row whose document count changed starts over, since positions may have moved."""
+    if len(_NOTICE_CACHE) >= _MAX_NOTICE_CACHE_ACCOUNTS and account_id not in _NOTICE_CACHE:
+        _NOTICE_CACHE.pop(next(iter(_NOTICE_CACHE)), None)
+    cache = _NOTICE_CACHE.setdefault(account_id, {})
+    for key in set(keys):
+        if cache.get(key, (0, {}))[0] != keys.count(key):
+            cache[key] = (keys.count(key), {})
+    return [(cache[key][1], keys[:index].count(key)) for index, key in enumerate(keys)]
+
+
 def _check_notice_response(response: httpx.Response) -> None:
     if _ends_session(response):
         raise HTTPException(status_code=401, detail="SESSION_EXPIRED")
@@ -899,21 +909,10 @@ async def _fetch_security_notices(
     client: httpx.AsyncClient, account_id: str, *, today: date | None = None
 ) -> list[dict[str, Any]]:
     today = today or date.today()
-    cached = _NOTICE_CACHE.get(account_id, {})
-    latest: date | None = None
-    for key in cached:
-        try:
-            seen = date.fromisoformat(key.split("|", 1)[0])
-        except ValueError:
-            continue
-        latest = seen if latest is None else max(latest, seen)
-    # After the first full scan, only the window from the latest known notice
-    # (with a week of overlap) is requested again; older rows stay in Picsou.
-    since = latest - timedelta(days=7) if latest is not None else None
     documents: list[dict[str, str]] = []
     seen_keys: set[str] = set()
     pages = 0
-    for from_date, to_date in history_windows(today, since):
+    for from_date, to_date in history_windows(today):
         pages += 1
         if pages > MAX_NOTICE_PAGES:
             raise AccountsFormatError(INCOMPLETE, "Notice pagination exceeded its cap")
@@ -942,74 +941,29 @@ async def _fetch_security_notices(
     if not documents:
         return []
 
-    def row_key(row: dict[str, str]) -> str:
-        return f"{row['date']}|{row['title']}"
-
-    counts: dict[str, int] = {}
-    for row in documents:
-        key = row_key(row)
-        counts[key] = counts.get(key, 0) + 1
-    reuse_keys = {
-        key for key, count in counts.items() if len(cached.get(key, [])) == count
-    }
-    parsed: list[dict[str, Any] | None] = [None] * len(documents)
-    occurrence: dict[str, int] = {}
-    downloads: list[tuple[int, dict[str, str]]] = []
-    for index, row in enumerate(documents):
-        key = row_key(row)
-        position = occurrence.get(key, 0)
-        occurrence[key] = position + 1
-        if key in reuse_keys:
-            parsed[index] = cached[key][position]
-        else:
-            downloads.append((index, row))
-
+    slots = _cache_slots(account_id, [f"{row['date']}|{row['title']}" for row in documents])
+    downloads = [
+        (row, slot, position)
+        for row, (slot, position) in zip(documents, slots)
+        if position not in slot
+    ]
     semaphore = asyncio.Semaphore(NOTICE_DOWNLOAD_CONCURRENCY)
 
-    async def one(row: dict[str, str]) -> dict[str, Any]:
+    # Cached one by one: a read cut short by a failure or the deadline resumes.
+    async def one(row: dict[str, str], slot: dict[int, Any], position: int) -> None:
         async with semaphore:
             pdf = await _fetch_notice_pdf(client, row["href"])
-            try:
-                return parse_transaction_notice(pdf)
-            except AccountsFormatError:
-                try:
-                    keywords = notice_keyword_lines(extract_pdf_lines(pdf))
-                    if keywords:
-                        log.warning(
-                            "BoursoBank securities notice keywords: %s",
-                            " | ".join(keywords),
-                        )
-                except Exception:
-                    pass
-                raise
+            slot[position] = parse_transaction_notice(pdf)
 
     results = await asyncio.gather(
-        *(one(row) for _index, row in downloads), return_exceptions=True
+        *(one(*download) for download in downloads), return_exceptions=True
     )
-    for (index, _row), result in zip(downloads, results):
-        if isinstance(result, HTTPException):
-            raise result
-        if isinstance(result, AccountsFormatError):
-            raise result
+    for result in results:
+        if isinstance(result, (httpx.HTTPError, ValueError)):
+            raise AccountsFormatError(FORMAT_CHANGED, "Notice document could not be read") from result
         if isinstance(result, BaseException):
-            if isinstance(result, (httpx.HTTPError, ValueError)):
-                raise AccountsFormatError(
-                    FORMAT_CHANGED, "Notice document could not be read"
-                ) from result
             raise result
-        parsed[index] = result
-
-    notices = [item for item in parsed if item is not None]
-    account_cache: dict[str, list[dict[str, Any]]] = {}
-    for index, row in enumerate(documents):
-        key = row_key(row)
-        if key in reuse_keys:
-            account_cache[key] = cached[key]
-        else:
-            account_cache.setdefault(key, []).append(parsed[index])
-    if len(_NOTICE_CACHE) >= _MAX_NOTICE_CACHE_ACCOUNTS and account_id not in _NOTICE_CACHE:
-        _NOTICE_CACHE.pop(next(iter(_NOTICE_CACHE)), None)
-    _NOTICE_CACHE[account_id] = account_cache
+    notices = [slot[position] for slot, position in slots]
     downloaded_count = len(downloads)
     log.info(
         "BoursoBank securities history: %d notice(s) read (%d downloaded, %d cached, %d page(s))",
@@ -1026,8 +980,11 @@ async def _read_security_notices(
 ) -> None:
     try:
         entry["transactions"] = await _fetch_security_notices(client, account_id, today=today)
-    except HTTPException:
-        raise
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            raise
+        entry["transactionWarning"] = "TRANSACTIONS_UNAVAILABLE"
+        log.warning("BoursoBank securities history: TRANSACTIONS_UNAVAILABLE (%s)", exc.detail)
     except AccountsFormatError as exc:
         warning = (
             "TRANSACTIONS_INCOMPLETE" if exc.code == INCOMPLETE else "TRANSACTIONS_UNAVAILABLE"
