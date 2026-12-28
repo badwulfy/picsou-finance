@@ -6,13 +6,15 @@
 pub mod accounts_parser;
 pub mod cookies;
 pub mod html;
+pub mod transaction_notices;
 pub mod virtual_pad;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
+use chrono::{DateTime, Days, NaiveDate, TimeDelta, Utc};
+use futures::StreamExt;
 use http::{Method, StatusCode};
 use regex::Regex;
 use rust_decimal::Decimal;
@@ -23,12 +25,16 @@ use url::Url;
 use uuid::Uuid;
 
 use self::accounts_parser::{
-    AccountKind, AccountsFormatError, FORMAT_CHANGED, MovementTransaction, PositionPayload,
-    choose_personal_identity_for_origin, guard_symbol_collisions, parse_dashboard, parse_iban_page,
-    parse_life_insurance, parse_operations, parse_per, parse_trading_summary,
+    AccountKind, AccountsFormatError, FORMAT_CHANGED, INCOMPLETE, MovementTransaction,
+    PositionPayload, choose_personal_identity_for_origin, guard_symbol_collisions, parse_dashboard,
+    parse_iban_page, parse_life_insurance, parse_operations, parse_per, parse_trading_summary,
 };
 use self::cookies::SessionCookieJar;
 use self::html::html_unescape;
+use self::transaction_notices::{
+    NoticeOperation, extract_pdf_lines, fingerprint_notices, history_windows_since,
+    is_notice_document_link_on, notice_keyword_lines, parse_notice_list, parse_transaction_notice,
+};
 use self::virtual_pad::{encode_password, extract_challenge, parse_virtual_pad};
 use crate::clock::{Clock, SystemClock};
 use crate::native_sidecars::common;
@@ -56,6 +62,12 @@ pub const APP_VALIDATION_TIMEOUT_SECONDS: u64 = 120;
 pub const APP_VALIDATION_POLL_SECONDS: u64 = 2;
 pub const REQUEST_TIMEOUT_SECONDS: u64 = 30;
 pub const MAX_MOVEMENT_PAGES: usize = 20;
+pub const MAX_NOTICE_PAGES: usize = 160;
+pub const MAX_NOTICES: usize = 500;
+const NOTICE_DOWNLOAD_CONCURRENCY: usize = 4;
+const MAX_NOTICE_CACHE_ACCOUNTS: usize = 64;
+const DOCUMENTS_PATH: &str = "/documents/bourse/";
+const NOTICE_DOCUMENT_TYPES: [&str; 2] = ["FAM_PEA", "FAM_AO"];
 pub const ACCOUNTS_HISTORY_DEADLINE_SECONDS: u64 = 60;
 pub const MAX_PENDING: usize = 16;
 const MAX_REDIRECTS: usize = 10;
@@ -735,12 +747,56 @@ pub fn same_origin_url(value: &str, base: &str, expected_origin: &str) -> Result
         .ok_or_else(|| "BoursoBank link left the expected origin".to_owned())
 }
 
+fn allowed_notice_url(raw: &str, base_url: &str) -> Option<Url> {
+    let url = Url::parse(raw).ok()?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let base = Url::parse(base_url).ok()?;
+    let same_origin = url.scheme() == base.scheme()
+        && url.host_str() == base.host_str()
+        && url.port_or_known_default() == base.port_or_known_default();
+    let allowlisted = url.scheme() == "https"
+        && url.port().is_none_or(|port| port == 443)
+        && matches!(
+            url.host_str(),
+            Some("clients.boursobank.com" | "api.boursobank.com")
+        );
+    (same_origin || allowlisted).then_some(url)
+}
+
+fn notice_continuation(raw: &str, base_url: &str) -> Option<(Url, String)> {
+    let url = allowed_notice_url(raw, base_url)?;
+    if url.path() != "/feature-redirect" {
+        return None;
+    }
+    let mut feature = None;
+    let mut key = None;
+    for (name, value) in url.query_pairs() {
+        if name == "featureId" {
+            feature = Some(value.to_string());
+        } else if name == "params[continuationKey]" {
+            key = Some(value.to_string());
+        }
+    }
+    if feature.as_deref() != Some("customer.documents_list_more") {
+        return None;
+    }
+    let key = key.filter(|value| !value.is_empty())?;
+    Some((url, key))
+}
+
 // ─── NativeBourso sidecar ───────────────────────────────────────────────────
+
+type NoticeCache = Arc<Mutex<HashMap<String, HashMap<String, Vec<NoticeOperation>>>>>;
 
 #[derive(Clone)]
 pub struct NativeBourso {
     config: BoursoConfig,
     pending: Arc<Mutex<PendingMap>>,
+    /// Parsed notices by account and `date|title` row, kept until the process exits so an
+    /// unchanged documents list downloads no PDF again.
+    notice_cache: NoticeCache,
 }
 
 impl Default for NativeBourso {
@@ -762,6 +818,7 @@ impl NativeBourso {
         Self {
             config,
             pending: Arc::new(Mutex::new(PendingMap::default())),
+            notice_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1585,6 +1642,372 @@ impl NativeBourso {
         Ok((collected, true))
     }
 
+    fn notice_documents_url(
+        &self,
+        account_id: &str,
+        from_date: NaiveDate,
+        to_date: NaiveDate,
+    ) -> String {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        serializer
+            .append_pair(
+                "FiltersTradingAccountDocumentsType[accountsKeys][]",
+                account_id,
+            )
+            .append_pair(
+                "FiltersTradingAccountDocumentsType[fromDate]",
+                &from_date.format("%d/%m/%Y").to_string(),
+            )
+            .append_pair(
+                "FiltersTradingAccountDocumentsType[toDate]",
+                &to_date.format("%d/%m/%Y").to_string(),
+            );
+        for document_type in NOTICE_DOCUMENT_TYPES {
+            serializer.append_pair(
+                "FiltersTradingAccountDocumentsType[documentsTypes][]",
+                document_type,
+            );
+        }
+        serializer
+            .append_pair("FiltersTradingAccountDocumentsType[filterIsin]", "")
+            .append_pair("FiltersTradingAccountDocumentsType[buttons][submit]", "");
+        let query = serializer.finish();
+        format!(
+            "{}{DOCUMENTS_PATH}?{query}",
+            self.config.base_url.trim_end_matches('/')
+        )
+    }
+
+    async fn send_notice_request(
+        &self,
+        session: &SessionClient,
+        url: &str,
+        ajax: bool,
+    ) -> Result<reqwest::Response, NativeError> {
+        let mut request = session.no_redirect.get(url);
+        if ajax {
+            request = request
+                .header("X-Requested-With", "XMLHttpRequest")
+                .header(http::header::ACCEPT, "text/html, */*; q=0.01");
+        }
+        let response = request.send().await.map_err(http_err)?;
+        let status = response.status();
+        let location = response
+            .headers()
+            .get(http::header::LOCATION)
+            .and_then(|value| value.to_str().ok());
+        if ends_session(status, location, url) {
+            return Err(session_expired());
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            return Err(NativeError::unavailable(status, response.headers()));
+        }
+        Ok(response)
+    }
+
+    async fn fetch_notice_list_page(
+        &self,
+        session: &SessionClient,
+        url: &str,
+    ) -> Result<(Vec<transaction_notices::NoticeRow>, Option<String>), NativeError> {
+        let validated = allowed_notice_url(url, &self.config.base_url)
+            .ok_or_else(|| NativeError::new(StatusCode::BAD_GATEWAY, FORMAT_CHANGED))?;
+        let response = self
+            .send_notice_request(session, validated.as_str(), false)
+            .await?;
+        if response.status() != StatusCode::OK {
+            tracing::warn!(
+                "BoursoBank securities documents page answered HTTP {}",
+                response.status().as_u16()
+            );
+            return Err(NativeError::new(StatusCode::BAD_GATEWAY, FORMAT_CHANGED));
+        }
+        let text = read_text(response).await?;
+        parse_notice_list(&text).map_err(|err| {
+            tracing::warn!(
+                "BoursoBank securities documents page rejected ({}: {})",
+                err.code,
+                err.message
+            );
+            NativeError::new(StatusCode::BAD_GATEWAY, err.code)
+        })
+    }
+
+    async fn fetch_notice_continuation(
+        &self,
+        session: &SessionClient,
+        next_url: &str,
+    ) -> Result<(Vec<transaction_notices::NoticeRow>, Option<String>), NativeError> {
+        let (url, _key) = notice_continuation(next_url, &self.config.base_url)
+            .ok_or_else(|| NativeError::new(StatusCode::BAD_GATEWAY, FORMAT_CHANGED))?;
+        let response = self
+            .send_notice_request(session, url.as_str(), true)
+            .await?;
+        if !response.status().is_redirection() {
+            tracing::warn!(
+                "BoursoBank securities pagination answered HTTP {} instead of a redirect",
+                response.status().as_u16()
+            );
+            return Err(NativeError::new(StatusCode::BAD_GATEWAY, FORMAT_CHANGED));
+        }
+        let location = response
+            .headers()
+            .get(http::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| NativeError::new(StatusCode::BAD_GATEWAY, FORMAT_CHANGED))?;
+        let joined = url
+            .join(location)
+            .map_err(|_| NativeError::new(StatusCode::BAD_GATEWAY, FORMAT_CHANGED))?;
+        let target = allowed_notice_url(joined.as_str(), &self.config.base_url)
+            .filter(|target| target.path().starts_with("/documents/documents-suite/"))
+            .ok_or_else(|| NativeError::new(StatusCode::BAD_GATEWAY, FORMAT_CHANGED))?;
+        let page = self
+            .send_notice_request(session, target.as_str(), true)
+            .await?;
+        if page.status() != StatusCode::OK {
+            tracing::warn!(
+                "BoursoBank securities continuation answered HTTP {}",
+                page.status().as_u16()
+            );
+            return Err(NativeError::new(StatusCode::BAD_GATEWAY, FORMAT_CHANGED));
+        }
+        let text = read_text(page).await?;
+        parse_notice_list(&text).map_err(|err| {
+            tracing::warn!(
+                "BoursoBank securities continuation rejected ({}: {})",
+                err.code,
+                err.message
+            );
+            NativeError::new(StatusCode::BAD_GATEWAY, err.code)
+        })
+    }
+
+    async fn fetch_notice_pdf(
+        &self,
+        session: &SessionClient,
+        href: &str,
+    ) -> Result<Vec<u8>, NativeError> {
+        if !is_notice_document_link_on(href, &self.config.base_url) {
+            return Err(NativeError::new(StatusCode::BAD_GATEWAY, FORMAT_CHANGED));
+        }
+        let response = self.send_notice_request(session, href, false).await?;
+        if response.status() != StatusCode::OK {
+            tracing::warn!(
+                "BoursoBank securities notice document answered HTTP {}",
+                response.status().as_u16()
+            );
+            return Err(NativeError::new(StatusCode::BAD_GATEWAY, FORMAT_CHANGED));
+        }
+        let bytes = response.bytes().await.map_err(http_err)?;
+        if bytes.len() > 10_000_000 || !bytes.starts_with(b"%PDF-") {
+            tracing::warn!("BoursoBank securities notice document was not a valid PDF");
+            return Err(NativeError::new(StatusCode::BAD_GATEWAY, FORMAT_CHANGED));
+        }
+        Ok(bytes.to_vec())
+    }
+
+    async fn fetch_security_notices(
+        &self,
+        session: &SessionClient,
+        account_id: &str,
+        today: Option<NaiveDate>,
+    ) -> Result<Vec<MovementTransaction>, NativeError> {
+        let today = today
+            .or(self.config.today_override)
+            .unwrap_or_else(|| civil_today(SystemClock.now(), self.config.zone));
+        let cached: HashMap<String, Vec<NoticeOperation>> = self
+            .notice_cache
+            .lock()
+            .await
+            .get(account_id)
+            .cloned()
+            .unwrap_or_default();
+        let latest = cached
+            .keys()
+            .filter_map(|key| {
+                key.split_once('|')
+                    .and_then(|(day, _)| day.parse::<NaiveDate>().ok())
+            })
+            .max();
+        let since = latest.and_then(|day| day.checked_sub_days(Days::new(7)));
+        let mut documents: Vec<transaction_notices::NoticeRow> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut pages = 0usize;
+        for (from_date, to_date) in history_windows_since(today, since) {
+            pages += 1;
+            if pages > MAX_NOTICE_PAGES {
+                return Err(NativeError::new(StatusCode::BAD_GATEWAY, INCOMPLETE));
+            }
+            let url = self.notice_documents_url(account_id, from_date, to_date);
+            let (rows, mut next_url) = self.fetch_notice_list_page(session, &url).await?;
+            documents.extend(rows);
+            while let Some(next) = next_url {
+                let (_, key) = notice_continuation(&next, &self.config.base_url)
+                    .ok_or_else(|| NativeError::new(StatusCode::BAD_GATEWAY, FORMAT_CHANGED))?;
+                if !seen_keys.insert(key) {
+                    return Err(NativeError::new(StatusCode::BAD_GATEWAY, INCOMPLETE));
+                }
+                pages += 1;
+                if pages > MAX_NOTICE_PAGES {
+                    return Err(NativeError::new(StatusCode::BAD_GATEWAY, INCOMPLETE));
+                }
+                let (rows, following) = self.fetch_notice_continuation(session, &next).await?;
+                documents.extend(rows);
+                next_url = following;
+            }
+            if documents.len() > MAX_NOTICES {
+                return Err(NativeError::new(StatusCode::BAD_GATEWAY, INCOMPLETE));
+            }
+        }
+        if documents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let row_key = |row: &transaction_notices::NoticeRow| format!("{}|{}", row.date, row.title);
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for row in &documents {
+            *counts.entry(row_key(row)).or_insert(0) += 1;
+        }
+        let reuse_keys: HashSet<String> = counts
+            .iter()
+            .filter(|(key, count)| cached.get(*key).is_some_and(|items| items.len() == **count))
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut parsed: Vec<Option<NoticeOperation>> = vec![None; documents.len()];
+        let mut occurrence: HashMap<String, usize> = HashMap::new();
+        let mut downloads: Vec<(usize, String)> = Vec::new();
+        for (index, row) in documents.iter().enumerate() {
+            let key = row_key(row);
+            let position = *occurrence.get(&key).unwrap_or(&0);
+            occurrence.insert(key.clone(), position + 1);
+            if reuse_keys.contains(&key)
+                && let Some(item) = cached.get(&key).and_then(|items| items.get(position))
+            {
+                parsed[index] = Some(item.clone());
+                continue;
+            }
+            downloads.push((index, row.href.clone()));
+        }
+        let downloaded_count = downloads.len();
+        let downloaded =
+            futures::stream::iter(downloads.into_iter().map(|(index, href)| async move {
+                let result = self.fetch_notice_pdf(session, &href).await;
+                (index, result)
+            }))
+            .buffer_unordered(NOTICE_DOWNLOAD_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        for (index, result) in downloaded {
+            match result {
+                Ok(pdf) => match parse_transaction_notice(&pdf) {
+                    Ok(notice) => parsed[index] = Some(notice),
+                    Err(err) => {
+                        tracing::warn!(
+                            "BoursoBank securities notice rejected ({}: {})",
+                            err.code,
+                            err.message
+                        );
+                        if let Ok(lines) = extract_pdf_lines(&pdf) {
+                            let keywords = notice_keyword_lines(&lines, 12);
+                            if !keywords.is_empty() {
+                                tracing::warn!(
+                                    "BoursoBank securities notice keywords: {}",
+                                    keywords.join(" | ")
+                                );
+                            }
+                        }
+                        return Err(NativeError::new(StatusCode::BAD_GATEWAY, err.code));
+                    }
+                },
+                Err(err)
+                    if err.status == StatusCode::UNAUTHORIZED
+                        || err.detail == "UPSTREAM_UNAVAILABLE" =>
+                {
+                    return Err(err);
+                }
+                Err(_) => {
+                    return Err(NativeError::new(StatusCode::BAD_GATEWAY, FORMAT_CHANGED));
+                }
+            }
+        }
+        let mut account_cache: HashMap<String, Vec<NoticeOperation>> = HashMap::new();
+        for (index, row) in documents.iter().enumerate() {
+            let key = row_key(row);
+            if reuse_keys.contains(&key) {
+                if let Some(items) = cached.get(&key) {
+                    account_cache.insert(key, items.clone());
+                }
+            } else if let Some(notice) = &parsed[index] {
+                account_cache.entry(key).or_default().push(notice.clone());
+            }
+        }
+        {
+            let mut cache = self.notice_cache.lock().await;
+            if cache.len() >= MAX_NOTICE_CACHE_ACCOUNTS
+                && !cache.contains_key(account_id)
+                && let Some(first) = cache.keys().next().cloned()
+            {
+                cache.remove(&first);
+            }
+            cache.insert(account_id.to_owned(), account_cache);
+        }
+        let notices = parsed.into_iter().flatten().collect::<Vec<_>>();
+        tracing::info!(
+            "BoursoBank securities history: {} notice(s) read ({} downloaded, {} cached, {} page(s))",
+            notices.len(),
+            downloaded_count,
+            notices.len().saturating_sub(downloaded_count),
+            pages
+        );
+        Ok(fingerprint_notices(notices)
+            .into_iter()
+            .filter_map(|notice| {
+                notice.external_id.map(|external_id| MovementTransaction {
+                    external_id,
+                    date: notice.date.format("%Y-%m-%d").to_string(),
+                    amount: notice.amount,
+                    description: notice.description,
+                    counterparty: None,
+                    kind: notice.kind,
+                    tx_type: Some(notice.tx_type),
+                    isin: Some(notice.isin),
+                    quantity: Some(notice.quantity),
+                    unit_price: Some(notice.unit_price),
+                    fees: Some(notice.fees),
+                })
+            })
+            .collect())
+    }
+
+    async fn read_security_notices(
+        &self,
+        session: &SessionClient,
+        entry: &mut AccountPayload,
+        account_id: &str,
+    ) -> Result<(), NativeError> {
+        match self.fetch_security_notices(session, account_id, None).await {
+            Ok(transactions) => {
+                entry.transactions = transactions;
+                Ok(())
+            }
+            Err(err)
+                if err.status == StatusCode::UNAUTHORIZED
+                    || err.detail == "UPSTREAM_UNAVAILABLE" =>
+            {
+                Err(err)
+            }
+            Err(err) => {
+                let warning = if err.detail == INCOMPLETE {
+                    "TRANSACTIONS_INCOMPLETE"
+                } else {
+                    "TRANSACTIONS_UNAVAILABLE"
+                };
+                entry.transaction_warning = Some(warning.to_owned());
+                tracing::warn!("BoursoBank securities history: {warning} ({})", err.detail);
+                Ok(())
+            }
+        }
+    }
+
     async fn read_history(&self, session: &SessionClient, entry: &mut AccountPayload, href: &str) {
         match self.fetch_iban(session, href).await {
             Ok(Some(iban)) => entry.iban = Some(iban),
@@ -1643,6 +2066,7 @@ impl NativeBourso {
 
         let mut payloads: Vec<AccountPayload> = Vec::with_capacity(accounts.len());
         let mut history_pending: Vec<(usize, String)> = Vec::new();
+        let mut notices_pending: Vec<(usize, String)> = Vec::new();
         let mut unreadable: usize = 0;
 
         for account in accounts {
@@ -1694,6 +2118,9 @@ impl NativeBourso {
                     entry.cash_balance = Some(portfolio.cash_eur);
                     entry.positions = portfolio.positions;
                     entry.valuation_line_count = portfolio.valuation_line_count;
+                    if matches!(account.kind, AccountKind::Pea | AccountKind::CompteTitres) {
+                        notices_pending.push((payloads.len(), account.id.clone()));
+                    }
                 }
                 Err(exc) => {
                     let short = &account.id[..account.id.len().min(8)];
@@ -1739,6 +2166,24 @@ impl NativeBourso {
                 .await;
                 if timed.is_ok() {
                     continue;
+                }
+            }
+            payloads[idx].transaction_warning = Some("TRANSACTIONS_UNAVAILABLE".to_owned());
+            unread += 1;
+        }
+        for (idx, account_id) in notices_pending {
+            let now = Instant::now();
+            if now < deadline {
+                let remaining = deadline.saturating_duration_since(now);
+                match tokio::time::timeout(
+                    remaining,
+                    self.read_security_notices(session, &mut payloads[idx], &account_id),
+                )
+                .await
+                {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(err)) => return Err(err),
+                    Err(_) => {}
                 }
             }
             payloads[idx].transaction_warning = Some("TRANSACTIONS_UNAVAILABLE".to_owned());

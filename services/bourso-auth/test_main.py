@@ -18,7 +18,19 @@ import httpx
 from fastapi import HTTPException
 
 from accounts_parser import AccountsFormatError
-from fixtures import DASHBOARD_HTML, MOVEMENTS_HTML, PER_HTML, PER_ID, RIB_HTML, dashboard_with_per
+from transaction_notices import history_windows
+from fixtures import (
+    DASHBOARD_HTML,
+    EMPTY_DOCUMENTS_HTML,
+    MOVEMENTS_HTML,
+    NOTICE_HREF,
+    NOTICE_PDF,
+    PER_HTML,
+    PER_ID,
+    RIB_HTML,
+    dashboard_with_per,
+    documents_page,
+)
 from main import (
     BASE_URL,
     AccountsRequest,
@@ -134,6 +146,10 @@ def default_handler(
                 200,
                 text=MOVEMENTS_HTML.replace(' data-operations-next-pagination="fixture-next"', ""),
             )
+        if path == "/documents/bourse/":
+            return httpx.Response(200, text=EMPTY_DOCUMENTS_HTML)
+        if path == "/services/api/files/transaction-notice-document.phtml":
+            return httpx.Response(200, content=NOTICE_PDF, headers={"content-type": "application/pdf"})
         # No instrument-quote call: the trading board ships the ISIN itself, so
         # any extra upstream request here is a regression.
         raise AssertionError(f"unexpected request: {request.url}")
@@ -380,10 +396,10 @@ class CollectAccountsTest(unittest.IsolatedAsyncioTestCase):
         pea = by_type["PEA"]
         self.assertEqual(pea.balanceEur, Decimal("143088.89"))
         self.assertEqual(len(pea.positions), 1)
-        self.assertIsNone(pea.transactionWarning)
+        self.assertEqual(pea.transactionWarning, "TRANSACTIONS_UNAVAILABLE")
 
         self.assertEqual(len(captured.output), 1)
-        self.assertIn("deadline reached, 2 account(s) without history", captured.output[0])
+        self.assertIn("deadline reached, 3 account(s) without history", captured.output[0])
         for leak in ("20810.50", "11010.00", "FR763", "/mouvements", "/rib", "http"):
             self.assertNotIn(leak, captured.output[0])
 
@@ -434,11 +450,12 @@ class CollectAccountsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ldds.transactions, [])
         self.assertIsNone(ldds.iban)
         self.assertEqual(ldds.transactionWarning, "TRANSACTIONS_UNAVAILABLE")
+        self.assertEqual(by_type["PEA"].transactionWarning, "TRANSACTIONS_UNAVAILABLE")
         self.assertFalse(any("/compte/epargne/" in path for path in requested))
 
         self.assertEqual(len(deadlines), 1)
         self.assertEqual(len(captured.output), 1)
-        self.assertIn("deadline reached, 2 account(s) without history", captured.output[0])
+        self.assertIn("deadline reached, 3 account(s) without history", captured.output[0])
 
     async def test_deadline_counts_from_the_start_of_the_accounts_read(self):
         requested = []
@@ -862,6 +879,7 @@ class IdentitySelectorFlowTest(unittest.IsolatedAsyncioTestCase):
                 f"/compte/cav/{'e2f509c466f5294f15abd873dbbf8a62'}/mouvements",
                 f"/compte/{'a8a23172b7e7c91c538831578242112e'}/rib",
                 f"/compte/epargne/ldd/{'a8a23172b7e7c91c538831578242112e'}/mouvements",
+                *["/documents/bourse/"] * len(history_windows(TODAY)),
             ],
         )
 
@@ -994,3 +1012,69 @@ class FraudEducationPageTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SecurityNoticeHistoryTest(unittest.IsolatedAsyncioTestCase):
+    async def test_pea_notices_import_as_signed_securities_transactions(self):
+        normal_handler = default_handler()
+        doc_requests = []
+
+        def handler(request):
+            if request.url.path == "/documents/bourse/":
+                doc_requests.append(request)
+                from_date = request.url.params.get("FiltersTradingAccountDocumentsType[fromDate]")
+                if from_date == history_windows(TODAY)[0][0].strftime("%d/%m/%Y"):
+                    return httpx.Response(
+                        200,
+                        text=documents_page(
+                            [
+                                (
+                                    "Avis d'opérés (FONDS EXEMPLE - FR0000000000)",
+                                    "10/03/2026",
+                                    NOTICE_HREF,
+                                )
+                            ]
+                        ),
+                    )
+                return normal_handler(request)
+            return normal_handler(request)
+
+        async with build_client(handler) as client:
+            accounts = await _collect_accounts(client, today=TODAY)
+
+        pea = next(account for account in accounts if account.type == "PEA")
+        self.assertIsNone(pea.transactionWarning)
+        self.assertEqual(len(pea.transactions), 1)
+        transaction = pea.transactions[0]
+        self.assertEqual(transaction["txType"], "BUY")
+        self.assertEqual(transaction["date"], "2026-03-10")
+        self.assertEqual(transaction["amount"], Decimal("-120.00"))
+        self.assertEqual(transaction["quantity"], Decimal("10"))
+        self.assertEqual(transaction["isin"], "FR0000000000")
+        self.assertTrue(transaction["externalId"].startswith("nb_"))
+        self.assertTrue(doc_requests)
+        self.assertTrue(
+            all(r.url.params.get("FiltersTradingAccountDocumentsType[accountsKeys][]") == PEA_ID for r in doc_requests)
+        )
+
+    async def test_a_failed_notice_read_keeps_balances_and_warns_without_history(self):
+        normal_handler = default_handler()
+
+        def handler(request):
+            if request.url.path == "/documents/bourse/":
+                return httpx.Response(
+                    200, text="<html>Votre intervalle de recherche est trop étendu.</html>"
+                )
+            return normal_handler(request)
+
+        with self.assertLogs("bourso-auth", level="WARNING") as captured:
+            async with build_client(handler) as client:
+                accounts = await _collect_accounts(client, today=TODAY)
+
+        pea = next(account for account in accounts if account.type == "PEA")
+        self.assertEqual(pea.balanceEur, Decimal("143088.89"))
+        self.assertEqual(len(pea.positions), 1)
+        self.assertEqual(pea.transactions, [])
+        self.assertEqual(pea.transactionWarning, "TRANSACTIONS_UNAVAILABLE")
+        self.assertTrue(any("securities history" in line and "TRANSACTIONS_UNAVAILABLE" in line for line in captured.output))
+        self.assertFalse(any("FR0000000000" in line or "FONDS EXEMPLE" in line for line in captured.output))

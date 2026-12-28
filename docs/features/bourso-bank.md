@@ -1,6 +1,6 @@
 # Feature: BoursoBank sync
 
-> Last updated: 2026-12-14
+> Last updated: 2026-12-27
 > Status: ✅ **Validated end-to-end against a live BoursoBank account**
 > (2026-08-11) — login, dashboard, PEA with 9 positions, reconciled exactly.
 > See "Verification boundaries" for what that run did and did not exercise.
@@ -33,8 +33,7 @@ why.
 |---|---|
 | Current accounts → `CHECKING`, with 90 days of transactions | Loans (`data-summary-loan`), insurance, `Bourso Protect` (`data-summary-insurance` / `data-summary-assurance`), accounts held for a minor (`data-summary-child`, "Comptes de mes enfants") |
 | Livrets → `LIVRET_A`, `LDDS`, `LEP`, `LIVRET_JEUNE`, `PEL`, `CEL`, else `SAVINGS`, with 90 days of transactions | Accounts BoursoBank aggregates from **other banks** |
-| PEA, PEA-PME → `PEA` | Securities-account transactions |
-| Compte-titres → `COMPTE_TITRES`, with positions | Orders, statements |
+| PEA, PEA-PME → `PEA`; compte-titres → `COMPTE_TITRES`, with positions and the transaction history reconstructed from the `avis d'opérés` / `avis d'opération PEA` notices (executed purchases and sales) | Orders, statements, dividends or corporate actions outside an operation notice |
 | Assurance-vie → `ASSURANCE_VIE`, unit-linked supports as positions, euro fund as cash | |
 | PER → `PER`, supports as positions (merged across compartments), pending payments as cash; an unreadable PER is skipped, not fatal | |
 
@@ -67,7 +66,7 @@ silently lose its history. Until #167 only `CHECKING` and `LEP` were read, and a
 Livret A, LDDS or Livret Bourso+ synced its balance with no operations. The
 sidecar preserves the card's exact URL and follows continuation tokens, capped
 at 20 pages. Booked rows carry their provider ID, date, signed amount and label;
-securities accounts and assurance-vie contracts remain holdings-only. The HTML selectors
+securities accounts take their history from the transaction notices described below, and assurance-vie contracts remain holdings-only. The HTML selectors
 follow the public Woob Boursorama connector, which reads livrets through
 the same history page as current accounts. The RIB page answers on the untyped
 `/compte/<id>/rib` only: the card's typed form, `/compte/cav/<id>/rib` or
@@ -577,6 +576,57 @@ See [the ADR](../decisions/2026-08-11-boursobank-httpx-sidecar.md).
   `test_every_kind_the_parser_emits_is_in_the_sidecar_contract` asserts the two
   agree, because CI runs the tests but no type checker.
 
+
+## Securities history from transaction notices (2026-12-27)
+
+A PEA or compte-titres now gets its history for the last five years from BoursoBank's
+**avis d'opérés** (`FAM_AO`) and **avis d'opération PEA** (`FAM_PEA`) documents.
+Each document is a PDF notice for one executed order; the documents page at
+`/documents/bourse/` lists them in 20-row pages with a continuation link.
+
+- The sidecar queries the documents page per securities account in
+  non-overlapping 700-day windows over the last five years (BoursoBank refuses a
+  search wider than two years), follows `/feature-redirect` pagination only on
+  the expected origin, and refuses a repeated continuation key or a cap overrun
+  with `TRANSACTIONS_INCOMPLETE`. A history over 500 notices is also incomplete.
+- The first sync scans the five-year history in 700-day windows. After that,
+  the sidecar keeps the parsed notices per account and `date|title` row and
+  only re-reads the window starting seven days before the latest cached notice,
+  so an unchanged history costs one list request and no PDF download. A new or
+  changed row is downloaded and parsed, and the cache is bounded to 64 accounts.
+- Each PDF is parsed in the sidecar without a PDF library: the ToUnicode CMap of
+  the text font maps the CID bytes to text, and the notice must carry the
+  expected execution table and amount footer. Only `ACHAT COMPTANT` and
+  `VENTE COMPTANT` on a security are accepted for now. The parser validates the
+  gross amount against quantity × executed price, the net amount against gross
+  and fees, and the ISIN shape. An unknown operation, a changed layout or a
+  failed download leaves the account's securities history empty with
+  `TRANSACTIONS_UNAVAILABLE` (or `TRANSACTIONS_INCOMPLETE` at a cap); balances
+  and holdings still sync.
+- A notice becomes one signed transaction: `BUY` has a negative net amount and
+  `SELL` a positive one, with `quantity`, `unitPrice`, `fees` (commission + fees),
+  `isin`, instrument label and the raw operation label. Its stable identifier is
+  a SHA-256 of the parsed fields plus an occurrence counter, never the rotating
+  download token.
+- The backend resolves the ISIN to the position's ticker (same resolver as the
+  holdings), requires every securities row to carry an identifier, ISIN,
+  quantity, price, fees and the right amount sign, and rejects a response mixing
+  a `transactionWarning` with transaction rows. Full history is reconciled by
+  identifier (or by day/amount/label for an older row), updating rows in place so
+  manual categories survive, and removing rows no longer reported only when the
+  five-year history was read. An empty successful read leaves the stored history
+  alone.
+- Before commit the sync backfills daily prices from each trade's first day;
+  after commit the existing complete-ledger sweep replays the trade ledger into
+  the account's past snapshots. A warning leaves the stored ledger and curve
+  untouched.
+
+The notice shape was taken from one synthetic fixture matching the captured
+table and PDF structure; the sale layout and other notice kinds are guarded by
+the same parser rules but have not been observed live. As always, the
+implementation uses synthetic fixtures only and never stores or logs notice
+content, tokens or account identifiers.
+
 ## Verification boundaries
 
 `services/bourso-auth` — 183 tests run inside the built image in CI, including the
@@ -661,6 +711,7 @@ the imported list against the BoursoBank dashboard after the first sync.
 ## Links
 
 - ADR: [2026-08-11 — BoursoBank via a browserless sidecar](../decisions/2026-08-11-boursobank-httpx-sidecar.md)
+- ADR: [2026-12-27 — BoursoBank securities history from transaction notices](../decisions/2026-12-27-boursobank-transaction-notice-history.md)
 - Related: [bourse-direct.md](./bourse-direct.md) — the fail-closed discipline this follows
 - Related: [degiro-sync.md](./degiro-sync.md) — the other `httpx`-only sidecar
 - Related: [encryption-at-rest.md](./encryption-at-rest.md)

@@ -1415,3 +1415,211 @@ async fn an_account_the_member_keeps_by_hand_is_left_alone_while_still_listed() 
     .await;
     check_kept_by_hand(BANK, URL, "/api/bourso", &sidecar, "bourso_pea-1").await;
 }
+
+fn securities_transaction(overrides: Value) -> Value {
+    let mut transaction = json!({
+        "externalId": "nb_0123456789abcdef0123456789abcdef",
+        "date": "2026-01-10",
+        "description": "FONDS EXEMPLE UCITS ETF",
+        "amount": n("-120.00"),
+        "kind": "ACHAT COMPTANT",
+        "txType": "BUY",
+        "isin": "FR0000120271",
+        "quantity": n("10"),
+        "unitPrice": n("12.00"),
+        "fees": n("0.00"),
+        "currency": "EUR"
+    });
+    if let Some(fields) = overrides.as_object() {
+        for (key, value) in fields {
+            transaction[key] = value.clone();
+        }
+    }
+    transaction
+}
+
+fn pea_with_notices(transactions: Vec<Value>, warning: Option<&str>) -> Value {
+    let mut account = pea(
+        vec![position(Some("FR0000120271"), "1rPACME", "10", "1000")],
+        "1250",
+        "250",
+    );
+    account["transactions"] = json!(transactions);
+    account["transactionWarning"] = json!(warning);
+    account
+}
+
+type StoredSecuritiesRow = (
+    i64,
+    String,
+    String,
+    String,
+    String,
+    Decimal,
+    String,
+    String,
+    String,
+    String,
+    Decimal,
+    Decimal,
+    Decimal,
+    bool,
+);
+
+#[tokio::test]
+async fn pea_notices_import_securities_fields_and_keep_their_row_across_resyncs() {
+    let (app, client, _, after, _sidecar) = synced(json!([pea_with_notices(
+        vec![securities_transaction(json!({}))],
+        None,
+    )]))
+    .await;
+    assert_eq!(after["syncStatus"], "SUCCESS");
+    let row: StoredSecuritiesRow = picsou::db::query_as(
+        "SELECT id, external_id, external_transaction_id, date::text, description, amount, \
+                type, tx_type, ticker, name, quantity, price_per_unit, fees, budget_neutral \
+         FROM \"transaction\"",
+    )
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(row.1, "nb_0123456789abcdef0123456789abcdef");
+    assert_eq!(row.2, "bourso:nb_0123456789abcdef0123456789abcdef");
+    assert_eq!(row.3, "2026-01-10");
+    assert_eq!(row.4, "FONDS EXEMPLE UCITS ETF");
+    assert_eq!(row.5, d("-120.00"));
+    assert_eq!(row.6, "ACHAT COMPTANT");
+    assert_eq!(row.7, "BUY");
+    assert_eq!(row.8, "FR0000120271");
+    assert_eq!(row.9, "FONDS EXEMPLE UCITS ETF");
+    assert_eq!(row.10, d("10"));
+    assert_eq!(row.11, d("12.00"));
+    assert_eq!(row.12, d("0.00"));
+    assert!(row.13, "a trade is internal to the investment account");
+    let row_id = row.0;
+
+    // A resync reports the same notice again: the row stays, updated in place.
+    let again = client.post("/api/bourso/sync").send().await;
+    assert_eq!(again.status, 202);
+    settle(&app).await;
+    assert_eq!(status(&client).await["syncStatus"], "SUCCESS");
+    let (kept_id, count): (i64, i64) =
+        picsou::db::query_as("SELECT min(id), count(*) FROM \"transaction\"")
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+    assert_eq!((kept_id, count), (row_id, 1));
+}
+
+#[tokio::test]
+async fn an_incomplete_notice_history_warning_leaves_the_stored_ledger_alone() {
+    let sidecar = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/accounts"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!([pea_with_notices(
+                vec![securities_transaction(json!({}))],
+                None,
+            )])),
+        )
+        .up_to_n_times(1)
+        .mount(&sidecar)
+        .await;
+    answer(
+        &sidecar,
+        "/accounts",
+        json!([pea_with_notices(vec![], Some("TRANSACTIONS_INCOMPLETE"))]),
+    )
+    .await;
+    let app = app_with_sidecar(URL, &sidecar).await;
+    let (client, member_id) = admin(&app).await;
+    store_session(&app, BANK, member_id, "plain-state").await;
+    client.post("/api/bourso/sync").send().await;
+    settle(&app).await;
+    assert_eq!(count(&app, "SELECT count(*) FROM \"transaction\"").await, 1);
+
+    client.post("/api/bourso/sync").send().await;
+    settle(&app).await;
+    assert_eq!(status(&client).await["syncStatus"], "SUCCESS");
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM \"transaction\"").await,
+        1,
+        "a failed notice read must not replace the complete stored history"
+    );
+}
+
+#[tokio::test]
+async fn invalid_securities_transactions_refuse_the_whole_snapshot() {
+    let cases = [
+        securities_transaction(json!({ "externalId": null })),
+        securities_transaction(json!({ "txType": "DIVIDEND" })),
+        securities_transaction(json!({ "isin": "NOT-AN-ISIN" })),
+        securities_transaction(json!({ "amount": n("120.00") })),
+        securities_transaction(json!({ "quantity": n("0") })),
+        securities_transaction(json!({ "fees": n("-1") })),
+    ];
+    for transaction in cases {
+        let (app, _, _, after, _sidecar) =
+            synced(json!([pea_with_notices(vec![transaction], None)])).await;
+        assert_eq!(after["lastSyncError"], "INVALID_DATA");
+        assert_eq!(count(&app, "SELECT count(*) FROM account").await, 0);
+    }
+
+    let (app, _, _, after, _sidecar) = synced(json!([pea_with_notices(
+        vec![securities_transaction(json!({}))],
+        Some("TRANSACTIONS_UNAVAILABLE"),
+    )]))
+    .await;
+    assert_eq!(after["lastSyncError"], "INVALID_DATA");
+    assert_eq!(count(&app, "SELECT count(*) FROM account").await, 0);
+}
+
+#[tokio::test]
+async fn a_pea_notice_ledger_replays_its_past_days_from_recorded_prices() {
+    let sidecar = MockServer::start().await;
+    answer(
+        &sidecar,
+        "/accounts",
+        json!([pea_with_notices(
+            vec![securities_transaction(json!({
+                "amount": n("-800.00"),
+                "quantity": n("10"),
+                "unitPrice": n("80.00")
+            }))],
+            None,
+        )]),
+    )
+    .await;
+    let app = app_with_sidecar(URL, &sidecar).await;
+    let (client, member_id) = admin(&app).await;
+    store_session(&app, BANK, member_id, "plain-state").await;
+    for day in 9..=15 {
+        picsou::db::query(
+            "INSERT INTO price_snapshot (ticker, date, price_eur, created_at) VALUES ('FR0000120271', $1, 100, now())",
+        )
+        .bind(chrono::NaiveDate::from_ymd_opt(2026, 1, day).unwrap())
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    }
+    client.post("/api/bourso/sync").send().await;
+    settle(&app).await;
+    assert_eq!(status(&client).await["syncStatus"], "SUCCESS");
+
+    let dates: Vec<String> = picsou::db::query_scalar(
+        "SELECT date::text FROM balance_snapshot WHERE date < '2026-01-15' ORDER BY date",
+    )
+    .fetch_all(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        dates,
+        vec![
+            "2026-01-10".to_owned(),
+            "2026-01-11".to_owned(),
+            "2026-01-12".to_owned(),
+            "2026-01-13".to_owned(),
+            "2026-01-14".to_owned(),
+        ],
+        "the notice ledger is replayed into the account's balance curve"
+    );
+}
