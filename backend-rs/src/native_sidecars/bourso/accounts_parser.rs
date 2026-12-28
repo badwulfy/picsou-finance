@@ -137,6 +137,17 @@ pub struct MovementTransaction {
     pub description: String,
     pub counterparty: Option<String>,
     pub kind: String,
+    /// Securities operations only (the transaction notices of a PEA/CTO).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantity: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_price: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fees: Option<Decimal>,
 }
 
 // ─── Value helpers ──────────────────────────────────────────────────────────
@@ -670,6 +681,11 @@ pub fn parse_operations(
             kind: movement_kind(&description).to_owned(),
             description,
             counterparty: None,
+            tx_type: None,
+            isin: None,
+            quantity: None,
+            unit_price: None,
+            fees: None,
         });
     }
 

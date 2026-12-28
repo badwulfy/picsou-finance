@@ -17,6 +17,9 @@ use picsou::native_sidecars::bourso::accounts_parser::{
 };
 use picsou::native_sidecars::bourso::cookies::SessionCookieJar;
 use picsou::native_sidecars::bourso::html::clean_text;
+use picsou::native_sidecars::bourso::transaction_notices::{
+    parse_notice_lines, parse_notice_list, parse_transaction_notice,
+};
 use picsou::native_sidecars::bourso::virtual_pad::{
     encode_password, extract_challenge, parse_virtual_pad, svg_digest,
 };
@@ -1805,6 +1808,174 @@ async fn mount_logout_redirect(server: &MockServer, page: &str) {
         .await;
 }
 
+const EMPTY_DOCUMENTS_HTML: &str =
+    r#"<table class="table documents__table" data-documents-list><tbody></tbody></table>"#;
+const SYNTHETIC_ISIN: &str = "FR0000000000";
+
+fn synthetic_notice_pdf(lines: &[&str]) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::collections::BTreeSet;
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+
+    let mut alphabet: BTreeSet<char> = lines.iter().flat_map(|line| line.chars()).collect();
+    alphabet.insert(' ');
+    let alphabet: Vec<char> = alphabet.into_iter().collect();
+    let codes: std::collections::HashMap<char, u32> = alphabet
+        .iter()
+        .enumerate()
+        .map(|(index, ch)| (*ch, index as u32 + 1))
+        .collect();
+    let mut bfchar = String::new();
+    for ch in &alphabet {
+        writeln!(bfchar, "<{:04X}> <{:04X}>", codes[ch], *ch as u32).unwrap();
+    }
+    let cmap = format!(
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+         /CIDSystemInfo <</Registry (Adobe)/Ordering (Identity)/Supplement 0>> def\n\
+         /CMapName /Synthetic-Identity def /CMapType 2 def\n\
+         1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+         {} beginbfchar\n{}endbfchar\n\
+         endcmap CMapName currentdict /CMap defineresource pop end end\n",
+        alphabet.len(),
+        bfchar
+    );
+    let mut content = b"BT\n/F 10 Tf\n40 800 Td\n".to_vec();
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            content.extend_from_slice(b"0 -12 Td\n");
+        }
+        content.push(b'(');
+        for ch in line.chars() {
+            let code = codes[&ch];
+            for byte in [(code >> 8) as u8, (code & 0xFF) as u8] {
+                if byte == b'(' || byte == b')' || byte == b'\\' {
+                    content.push(b'\\');
+                    content.push(byte);
+                } else if (32..=126).contains(&byte) {
+                    content.push(byte);
+                } else {
+                    content.extend_from_slice(format!("\\{byte:03o}").as_bytes());
+                }
+            }
+        }
+        content.extend_from_slice(b") Tj\n");
+    }
+    content.extend_from_slice(b"ET\n");
+
+    let compress = |data: &[u8]| {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    };
+    let cmap_stream = compress(cmap.as_bytes());
+    let content_stream = compress(&content);
+    let objects: Vec<(usize, Vec<u8>)> = vec![
+        (
+            5,
+            b"<< /Type /Font /Subtype /Type0 /BaseFont /Synthetic /Encoding /Identity-H /ToUnicode 7 0 R /DescendantFonts [6 0 R] >>".to_vec(),
+        ),
+        (
+            6,
+            b"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Synthetic /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>".to_vec(),
+        ),
+        (
+            7,
+            format!("<< /Filter /FlateDecode /Length {} >>\nstream\n", cmap_stream.len())
+                .into_bytes()
+                .into_iter()
+                .chain(cmap_stream)
+                .chain(b"\nendstream".iter().copied())
+                .collect(),
+        ),
+        (
+            8,
+            format!("<< /Filter /FlateDecode /Length {} >>\nstream\n", content_stream.len())
+                .into_bytes()
+                .into_iter()
+                .chain(content_stream)
+                .chain(b"\nendstream".iter().copied())
+                .collect(),
+        ),
+        (
+            9,
+            b"<< /Type /Page /Parent 10 0 R /Resources << /Font << /F 5 0 R >> >> /Contents 8 0 R /MediaBox [0 0 595 842] >>".to_vec(),
+        ),
+        (10, b"<< /Type /Pages /Count 1 /Kids [9 0 R] >>".to_vec()),
+        (11, b"<< /Type /Catalog /Pages 10 0 R >>".to_vec()),
+    ];
+    let mut output = b"%PDF-1.4\n".to_vec();
+    for (number, body) in objects {
+        output.extend_from_slice(format!("{number} 0 obj\n").as_bytes());
+        output.extend_from_slice(&body);
+        output.extend_from_slice(b"\nendobj\n");
+    }
+    output.extend_from_slice(b"trailer\n<< /Root 11 0 R >>\n%%EOF\n");
+    output
+}
+
+fn synthetic_notice_lines() -> Vec<&'static str> {
+    vec![
+        "OPERATION DE BOURSE",
+        "le 10/03/2026",
+        "ACHAT COMPTANT",
+        "ACTION",
+        "Date et heure",
+        "locale d'exécution",
+        "Quantité",
+        "Informations sur la valeur",
+        "Informations sur l'exécution",
+        "10/03/2026",
+        "11:22:33",
+        "10",
+        "FONDS EXEMPLE UCITS ETF",
+        "Référence :",
+        "000000000000",
+        "Type d'ordre :",
+        "à cours limite",
+        "Cours demandé :",
+        "12,0000 EUR",
+        "Code ISIN :",
+        SYNTHETIC_ISIN,
+        "Cours exécuté :",
+        "12,000 EUR",
+        "Lieu d'exécution :",
+        "EURONEXT PARIS",
+        "Montant brut",
+        "Commission",
+        "Frais (¨)",
+        "Montant net au débit de votre compte",
+        "120,00 EUR",
+        "0,00 EUR",
+        " ",
+        "120,00 EUR",
+    ]
+}
+
+fn notice_documents_html(rows: &[(&str, &str)], next_url: Option<&str>) -> String {
+    let body: String = rows
+        .iter()
+        .map(|(name, href)| {
+            let escaped = href.replace('&', "&amp;");
+            format!(
+                r#"<tr class="table__line "><td class="documents__name"><a href="{escaped}">{name}</a></td><td class="documents__date">10/03/2026</td></tr>"#
+            )
+        })
+        .collect();
+    let next = next_url
+        .map(|url| {
+            format!(
+                r#"<a data-documents-next-pagination-url="{}" href="javascript://;">next</a>"#,
+                url.replace('&', "&amp;")
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        r#"<table class="table documents__table" data-documents-list><tbody>{body}</tbody></table>{next}"#
+    )
+}
+
 async fn mount_standard_accounts(server: &MockServer, dashboard: &str, trading: Value) {
     let api_base = format!("{}/services/api/v1.7", server.uri());
     Mock::given(method("GET"))
@@ -1832,6 +2003,11 @@ async fn mount_standard_accounts(server: &MockServer, dashboard: &str, trading: 
     Mock::given(method("GET"))
         .and(path_regex(r"/mouvements$"))
         .respond_with(ResponseTemplate::new(200).set_body_string(MOVEMENTS_HTML))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/documents/bourse/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(EMPTY_DOCUMENTS_HTML))
         .mount(server)
         .await;
 }
@@ -2660,7 +2836,7 @@ async fn history_deadline_pagination_cap_and_session_expiry() {
     assert_eq!(checking["iban"], "FR7630006000011234567890189");
     let pea = list.iter().find(|a| a["type"] == "PEA").unwrap();
     assert_eq!(pea["positions"].as_array().unwrap().len(), 1);
-    assert!(pea["transactionWarning"].is_null());
+    assert_eq!(pea["transactionWarning"], "TRANSACTIONS_UNAVAILABLE");
 
     // 2. Repeated continuation token stops after 2 requests with TRANSACTIONS_INCOMPLETE;
     //    page cap stops at MAX_MOVEMENT_PAGES.
@@ -3385,4 +3561,167 @@ fn bourso_parsers_report_errors_instead_of_panicking_on_decimal_overflow() {
 
     // money_close with opposite extremes must return false without panicking.
     assert!(!money_close(Decimal::MAX, -Decimal::MAX));
+}
+
+#[test]
+fn transaction_notice_parser_reads_a_synthetic_notice_and_refuses_other_shapes() {
+    let pdf = synthetic_notice_pdf(&synthetic_notice_lines());
+    let notice = parse_transaction_notice(&pdf).unwrap();
+    assert_eq!(notice.tx_type, "BUY");
+    assert_eq!(notice.isin, SYNTHETIC_ISIN);
+    assert_eq!(notice.description, "FONDS EXEMPLE UCITS ETF");
+    assert_eq!(notice.amount, d("-120.00"));
+    assert_eq!(notice.quantity, d("10"));
+    assert_eq!(notice.unit_price, d("12.000"));
+    assert_eq!(notice.fees, d("0.00"));
+
+    let mut foreign = synthetic_notice_lines();
+    foreign[2] = "ACHAT COMPTANT ETR";
+    assert_eq!(
+        parse_notice_lines(
+            &foreign
+                .iter()
+                .map(|line| (*line).to_owned())
+                .collect::<Vec<_>>()
+        )
+        .unwrap()
+        .tx_type,
+        "BUY"
+    );
+    let mut bad = synthetic_notice_lines();
+    bad[2] = "SOUSCRIPTION";
+    assert!(
+        parse_notice_lines(
+            &bad.iter()
+                .map(|line| (*line).to_owned())
+                .collect::<Vec<_>>()
+        )
+        .is_err()
+    );
+    assert!(parse_transaction_notice(b"<html>not a pdf</html>").is_err());
+
+    let no_table = parse_notice_list("<html>no document</html>").unwrap();
+    assert!(no_table.0.is_empty());
+    assert!(no_table.1.is_none());
+    assert!(
+        parse_notice_list("<html>Votre intervalle de recherche est trop étendu.</html>").is_err()
+    );
+    let empty = parse_notice_list(EMPTY_DOCUMENTS_HTML).unwrap();
+    assert!(empty.0.is_empty());
+    assert!(empty.1.is_none());
+}
+
+#[tokio::test]
+async fn pea_transaction_notices_are_attached_as_securities_transactions() {
+    let server = MockServer::start().await;
+    mount_standard_accounts(&server, DASHBOARD_HTML, default_trading_summary()).await;
+    let today = NaiveDate::from_ymd_opt(2026, 10, 15).unwrap();
+    let trade_date = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+    let (from, _to) = picsou::native_sidecars::bourso::transaction_notices::history_windows(today)
+        .into_iter()
+        .find(|(start, end)| *start <= trade_date && trade_date <= *end)
+        .expect("a history window covers the notice date");
+    let href = format!(
+        "{}/services/api/files/transaction-notice-document.phtml?type=deflap&id=fixture-notice-1&type=AO",
+        server.uri()
+    );
+    let page = notice_documents_html(&[("Avis d'opérés (FONDS EXEMPLE)", href.as_str())], None);
+    let recent_from = trade_date
+        .checked_sub_days(chrono::Days::new(7))
+        .expect("valid date")
+        .format("%d/%m/%Y")
+        .to_string();
+    for from_date in [from.format("%d/%m/%Y").to_string(), recent_from] {
+        Mock::given(method("GET"))
+            .and(path("/documents/bourse/"))
+            .and(query_param(
+                "FiltersTradingAccountDocumentsType[fromDate]",
+                from_date,
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_string(page.clone()))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+    let pdf_hits = Arc::new(AtomicUsize::new(0));
+    let hits = pdf_hits.clone();
+    let pdf_bytes = synthetic_notice_pdf(&synthetic_notice_lines());
+    Mock::given(method("GET"))
+        .and(path(
+            "/services/api/files/transaction-notice-document.phtml",
+        ))
+        .respond_with(move |_req: &Request| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_bytes(pdf_bytes.clone())
+        })
+        .mount(&server)
+        .await;
+
+    let state = valid_session_state("127.0.0.1");
+    let bourso = bourso_for_server(&server);
+    for _ in 0..2 {
+        let response = bourso
+            .call(
+                Method::POST,
+                "/accounts",
+                Some(json!({ "sessionState": state })),
+            )
+            .await
+            .unwrap();
+        let pea = response["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|account| account["type"] == "PEA")
+            .unwrap();
+        assert!(pea["transactionWarning"].is_null());
+        let transactions = pea["transactions"].as_array().unwrap();
+        assert_eq!(transactions.len(), 1);
+        let transaction = &transactions[0];
+        assert_eq!(transaction["txType"], "BUY");
+        assert_eq!(transaction["date"], "2026-03-10");
+        assert_eq!(transaction["isin"], SYNTHETIC_ISIN);
+        assert!(
+            transaction["externalId"]
+                .as_str()
+                .unwrap()
+                .starts_with("nb_")
+        );
+        assert_eq!(transaction["amount"], "-120.00");
+    }
+    assert_eq!(
+        pdf_hits.load(Ordering::SeqCst),
+        1,
+        "an unchanged notice list must not download the PDF again"
+    );
+}
+
+#[tokio::test]
+async fn unreadable_notice_history_warns_without_dropping_the_pea() {
+    let server = MockServer::start().await;
+    mount_standard_accounts(&server, DASHBOARD_HTML, default_trading_summary()).await;
+    Mock::given(method("GET"))
+        .and(path("/documents/bourse/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>temporary error</html>"))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let state = valid_session_state("127.0.0.1");
+    let response = bourso_for_server(&server)
+        .call(
+            Method::POST,
+            "/accounts",
+            Some(json!({ "sessionState": state })),
+        )
+        .await
+        .unwrap();
+    let pea = response["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["type"] == "PEA")
+        .unwrap();
+    assert_eq!(pea["transactionWarning"], "TRANSACTIONS_UNAVAILABLE");
+    assert_eq!(pea["positions"].as_array().unwrap().len(), 1);
+    assert!(pea["transactions"].as_array().unwrap().is_empty());
 }

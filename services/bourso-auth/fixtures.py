@@ -1,3 +1,4 @@
+from __future__ import annotations
 """Captured BoursoBank fixtures, transcribed from the reference implementation.
 
 Source: https://github.com/azerpas/bourso-api
@@ -572,3 +573,149 @@ PER_HTML = per_page(
         "30,00 €",
     ),
 )
+
+
+# ─── Securities transaction notices ────────────────────────────────────────
+# Synthetic only: the documents list mirrors the captured table markup, and the
+# PDF is generated here with a small ToUnicode-mapped font, not copied from a
+# customer document. No real account, holder or trade appears in these values.
+
+def notice_pdf(lines: list[str]) -> bytes:
+    """A one-page synthetic notice PDF whose text chunks are `lines`."""
+    alphabet = sorted(set("".join(lines)) | {" "})
+    codes = {char: index + 1 for index, char in enumerate(alphabet)}
+    bfchar = "".join(
+        f"<{codes[char]:04X}> <{ord(char):04X}>\n" for char in alphabet
+    )
+    cmap = (
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
+        "/CIDSystemInfo <</Registry (Adobe)/Ordering (Identity)/Supplement 0>> def\n"
+        "/CMapName /Synthetic-Identity def /CMapType 2 def\n"
+        "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+        f"{len(alphabet)} beginbfchar\n{bfchar}endbfchar\n"
+        "endcmap CMapName currentdict /CMap defineresource pop end end\n"
+    ).encode("latin1")
+
+    def literal(text: str) -> bytes:
+        output = bytearray(b"(")
+        for char in text:
+            code = codes[char]
+            for byte in (code >> 8, code & 0xFF):
+                if byte in (40, 41, 92):
+                    output += b"\\" + bytes([byte])
+                elif 32 <= byte <= 126:
+                    output.append(byte)
+                else:
+                    output += f"\\{byte:03o}".encode("ascii")
+        output += b")"
+        return bytes(output)
+
+    content = bytearray(b"BT\n/F 10 Tf\n40 800 Td\n")
+    for index, line in enumerate(lines):
+        if index:
+            content += b"0 -12 Td\n"
+        content += literal(line) + b" Tj\n"
+    content += b"ET\n"
+
+    import zlib
+
+    cmap_stream = zlib.compress(cmap)
+    content_stream = zlib.compress(bytes(content))
+    objects = {
+        5: b"<< /Type /Font /Subtype /Type0 /BaseFont /Synthetic /Encoding /Identity-H "
+        b"/ToUnicode 7 0 R /DescendantFonts [6 0 R] >>",
+        6: b"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Synthetic "
+        b"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>",
+        7: b"<< /Filter /FlateDecode /Length "
+        + str(len(cmap_stream)).encode()
+        + b" >>\nstream\n"
+        + cmap_stream
+        + b"\nendstream",
+        8: b"<< /Filter /FlateDecode /Length "
+        + str(len(content_stream)).encode()
+        + b" >>\nstream\n"
+        + content_stream
+        + b"\nendstream",
+        9: b"<< /Type /Page /Parent 10 0 R /Resources << /Font << /F 5 0 R >> >> "
+        b"/Contents 8 0 R /MediaBox [0 0 595 842] >>",
+        10: b"<< /Type /Pages /Count 1 /Kids [9 0 R] >>",
+        11: b"<< /Type /Catalog /Pages 10 0 R >>",
+    }
+    output = bytearray(b"%PDF-1.4\n")
+    for number, body in objects.items():
+        output += f"{number} 0 obj\n".encode("ascii") + body + b"\nendobj\n"
+    output += b"trailer\n<< /Root 11 0 R >>\n%%EOF\n"
+    return bytes(output)
+
+
+NOTICE_ISIN = "FR0000000000"
+NOTICE_HREF = (
+    "https://api.boursobank.com/services/api/files/transaction-notice-document.phtml"
+    "?type=deflap&id=fixture-notice-1&type=AO"
+)
+NOTICE_LINES = [
+    "OPERATION DE BOURSE",
+    "le 10/03/2026",
+    "ACHAT COMPTANT",
+    "ACTION",
+    "Date et heure",
+    "locale d'exécution",
+    "Quantité",
+    "Informations sur la valeur",
+    "Informations sur l'exécution",
+    "10/03/2026",
+    "11:22:33",
+    "10",
+    "FONDS EXEMPLE UCITS ETF",
+    "Référence :",
+    "000000000000",
+    "Type d'ordre :",
+    "à cours limite",
+    "Cours demandé :",
+    "12,0000 EUR",
+    "Code ISIN :",
+    NOTICE_ISIN,
+    "Cours exécuté :",
+    "12,000 EUR",
+    "Lieu d'exécution :",
+    "EURONEXT PARIS",
+    "Montant brut",
+    "Commission",
+    "Frais (¨)",
+    "Montant net au débit de votre compte",
+    "120,00 EUR",
+    "0,00 EUR",
+    " ",
+    "120,00 EUR",
+]
+NOTICE_PDF = notice_pdf(NOTICE_LINES)
+
+EMPTY_DOCUMENTS_HTML = (
+    '<table class="table documents__table" data-documents-list>'
+    "<tbody></tbody></table>"
+)
+
+
+def documents_page(rows: list[tuple[str, str, str]], next_url: str | None = None) -> str:
+    """Synthetic `/documents/bourse/` HTML; rows are (name, date, href)."""
+    import html as html_module
+
+    body = []
+    for name, day, href in rows:
+        body.append(
+            '<tr class="table__line ">'
+            f'<td class="documents__name"><a href="{html_module.escape(href, quote=True)}">{name}</a></td>'
+            f'<td class="documents__date">{day}</td>'
+            "</tr>"
+        )
+    pagination = (
+        f'<a data-documents-next-pagination-url="{html_module.escape(next_url, quote=True)}" href="javascript://;">'
+        "Documents suivants</a>"
+        if next_url
+        else ""
+    )
+    return (
+        '<table class="table documents__table" data-documents-list><tbody>'
+        + "".join(body)
+        + f"</tbody></table>{pagination}"
+    )

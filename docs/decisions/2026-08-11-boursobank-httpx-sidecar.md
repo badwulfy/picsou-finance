@@ -1,7 +1,7 @@
 # ADR: BoursoBank through a browserless sidecar, app-push only
 
 > Date: 2026-08-11
-> Status: ✅ Active
+> Status: ✅ Active — point 6 amended by [transaction notice history](./2026-12-27-boursobank-transaction-notice-history.md)
 
 ## Context
 
@@ -41,7 +41,7 @@ and what to do about BoursoBank's own aggregation of other banks' accounts.
    `API_URL` and `USER_HASH` are re-read from `BRS_CONFIG` on every sync.
 5. **Accounts BoursoBank aggregates from other banks are not imported**, and the
    number skipped is logged.
-6. Loans and transactions are out of scope.
+6. Loans are out of scope. Cash transactions and securities transaction notices were added later; the securities notice history is recorded in the [2026-12-27 ADR](./2026-12-27-boursobank-transaction-notice-history.md).
 7. Authentication only queues the import. The job state
    (`IDLE → QUEUED → RUNNING → SUCCESS/FAILED`) is persisted, jobs are fenced by
    session id, and jobs interrupted by a restart are failed at startup.

@@ -2,13 +2,13 @@
 //! expired session log in again, the strict validation of a snapshot (all or nothing) and its
 //! write over the member's accounts.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use crate::db::DbHandle;
 use async_trait::async_trait;
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Months, NaiveDate, TimeDelta, Utc};
 use regex::Regex;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -27,13 +27,16 @@ use crate::connectors::sidecar::{
 use crate::error::{AppError, AppResult};
 use crate::ledger::accounts::{self, NewAccount};
 use crate::ledger::categorize::{self, CategorizationContext};
-use crate::ledger::model::{Account, AccountType, HoldingDraft};
+use crate::ledger::model::{
+    Account, AccountType, HoldingDraft, NewTransaction, Transaction, TransactionType,
+};
 use crate::ledger::prices::PriceNeeds;
 use crate::ledger::providers::BOURSO as PROVIDER;
 use crate::ledger::sidecar::{SidecarBank, SidecarErrorCode, SidecarTransaction, SourceSyncResult};
 use crate::ledger::sync_values::{
     clean, error_code, limit, lines_close, money_close, sum_complete, weighted_average,
 };
+use crate::ledger::transactions::{self, StoredByContent};
 use crate::ledger::valuation::{self, SnapshotContext};
 use crate::ledger::{holdings, members, sidecar_import, snapshots};
 
@@ -114,9 +117,45 @@ struct AccountData {
     #[serde(default)]
     snapshot_complete: bool,
     iban: Option<String>,
-    transactions: Option<Vec<SidecarTransaction>>,
+    transactions: Option<Vec<BoursoTransaction>>,
+    /// Set when the sidecar could not read a history completely; the backend then leaves the
+    /// stored ledger alone instead of replacing it with a partial one.
+    transaction_warning: Option<String>,
     /// Line-valued accounts only: the rows the sidecar reconciled, euro-fund rows included.
     valuation_line_count: Option<i32>,
+}
+
+/// One sidecar transaction, cash or securities. The securities-only fields are absent on cash
+/// movements; the transaction-notice history fills them for a PEA or a securities account.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BoursoTransaction {
+    external_id: Option<String>,
+    date: Option<NaiveDate>,
+    description: Option<String>,
+    amount: Option<Decimal>,
+    counterparty: Option<String>,
+    kind: Option<String>,
+    currency: Option<String>,
+    tx_type: Option<String>,
+    isin: Option<String>,
+    quantity: Option<Decimal>,
+    unit_price: Option<Decimal>,
+    fees: Option<Decimal>,
+}
+
+impl BoursoTransaction {
+    fn into_sidecar(self) -> SidecarTransaction {
+        SidecarTransaction {
+            external_id: self.external_id,
+            date: self.date,
+            description: self.description,
+            amount: self.amount,
+            counterparty: self.counterparty,
+            kind: self.kind,
+            currency: self.currency,
+        }
+    }
 }
 
 /// The sidecar's /accounts answer. A sidecar older than #632 sends the bare account list.
@@ -186,6 +225,22 @@ pub struct PreparedAccount {
     positions: Vec<PreparedPosition>,
     iban: Option<String>,
     transactions: Vec<SidecarTransaction>,
+    securities_transactions: Vec<PreparedSecuritiesTransaction>,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedSecuritiesTransaction {
+    external_id: String,
+    date: NaiveDate,
+    description: String,
+    amount: Decimal,
+    kind: Option<String>,
+    tx_type: TransactionType,
+    ticker: String,
+    isin: String,
+    quantity: Decimal,
+    unit_price: Decimal,
+    fees: Decimal,
 }
 
 #[derive(Debug, Clone)]
@@ -226,7 +281,15 @@ impl SyncStrategy for Strategy {
             }
             Err(e) => return Err(e),
         };
-        Ok(prepare_accounts(state, fetched).await?)
+        let snapshot = prepare_accounts(state, fetched).await?;
+        if snapshot
+            .accounts
+            .iter()
+            .any(|account| !account.securities_transactions.is_empty())
+        {
+            backfill_prices(state, &snapshot, job.member_id).await;
+        }
+        Ok(snapshot)
     }
 
     async fn commit(
@@ -266,6 +329,13 @@ impl SyncStrategy for Strategy {
             needs.account(account.account_type, "EUR", None, [""; 0]);
             for p in &account.positions {
                 needs.line(account.account_type, &p.ticker, p.isin.as_deref());
+            }
+            for transaction in &account.securities_transactions {
+                needs.line(
+                    account.account_type,
+                    &transaction.ticker,
+                    Some(&transaction.isin),
+                );
             }
         }
         needs
@@ -710,6 +780,51 @@ async fn prepare_accounts(state: &AppState, fetched: Fetched) -> Result<Snapshot
             // A livret has one number and no cash leg; 0 would report a phantom cash balance.
             (None, None)
         };
+        let is_securities = matches!(account_type, AccountType::Pea | AccountType::CompteTitres);
+        let raw_transactions = account.transactions.unwrap_or_default();
+        let (transactions, securities_transactions) = if is_securities {
+            if let Some(warning) = account.transaction_warning.as_deref() {
+                if !raw_transactions.is_empty() {
+                    return Err(invalid(
+                        "BoursoBank returned transactions with an incomplete history warning",
+                    ));
+                }
+                tracing::warn!(
+                    "BoursoBank securities history: stored ledger left unchanged (warning={warning})"
+                );
+                (Vec::new(), Vec::new())
+            } else {
+                let by_isin: HashMap<String, String> = positions
+                    .iter()
+                    .filter_map(|position| {
+                        position
+                            .isin
+                            .clone()
+                            .map(|isin| (isin, position.ticker.clone()))
+                    })
+                    .collect();
+                let mut seen = HashSet::new();
+                let mut prepared_transactions = Vec::with_capacity(raw_transactions.len());
+                for raw in raw_transactions {
+                    let transaction = prepare_security_transaction(state, raw, &by_isin).await?;
+                    if !seen.insert(transaction.external_id.clone()) {
+                        return Err(invalid(
+                            "BoursoBank returned duplicate securities transaction identifiers",
+                        ));
+                    }
+                    prepared_transactions.push(transaction);
+                }
+                (Vec::new(), prepared_transactions)
+            }
+        } else {
+            (
+                raw_transactions
+                    .into_iter()
+                    .map(BoursoTransaction::into_sidecar)
+                    .collect(),
+                Vec::new(),
+            )
+        };
         prepared.push(PreparedAccount {
             external_id,
             name: limit(account.name.as_deref(), 100, "BoursoBank account"),
@@ -719,7 +834,8 @@ async fn prepare_accounts(state: &AppState, fetched: Fetched) -> Result<Snapshot
             invested_amount_eur,
             positions,
             iban: account.iban,
-            transactions: account.transactions.unwrap_or_default(),
+            transactions,
+            securities_transactions,
         });
     }
     Ok(Snapshot {
@@ -859,6 +975,102 @@ async fn resolve_ticker(
     }
 }
 
+async fn prepare_security_transaction(
+    state: &AppState,
+    raw: BoursoTransaction,
+    by_isin: &HashMap<String, String>,
+) -> Result<PreparedSecuritiesTransaction, SyncError> {
+    let external_id = clean(raw.external_id.as_deref())
+        .filter(|id| id.encode_utf16().count() <= 100)
+        .ok_or_else(|| invalid("BoursoBank returned an invalid securities transaction id"))?;
+    let tx_type = match clean(raw.tx_type.as_deref()).as_deref() {
+        Some("BUY") => TransactionType::Buy,
+        Some("SELL") => TransactionType::Sell,
+        _ => {
+            return Err(invalid(
+                "BoursoBank returned an unknown securities transaction type",
+            ));
+        }
+    };
+    let date = raw
+        .date
+        .ok_or_else(|| invalid("BoursoBank returned a securities transaction without a date"))?;
+    let description = clean(raw.description.as_deref())
+        .ok_or_else(|| invalid("BoursoBank returned a securities transaction without a label"))?;
+    let description: String = description.chars().take(255).collect();
+    let amount = raw
+        .amount
+        .ok_or_else(|| invalid("BoursoBank returned a securities transaction without an amount"))?;
+    if (tx_type == TransactionType::Buy && amount >= Decimal::ZERO)
+        || (tx_type == TransactionType::Sell && amount <= Decimal::ZERO)
+    {
+        return Err(invalid(
+            "BoursoBank returned a securities transaction with an unexpected sign",
+        ));
+    }
+    let isin = normalize_isin(raw.isin.as_deref())?
+        .ok_or_else(|| invalid("BoursoBank returned a securities transaction without an ISIN"))?;
+    let quantity = raw
+        .quantity
+        .filter(|quantity| *quantity > Decimal::ZERO)
+        .ok_or_else(|| invalid("BoursoBank returned an invalid securities quantity"))?;
+    let unit_price = raw
+        .unit_price
+        .filter(|price| *price > Decimal::ZERO)
+        .ok_or_else(|| invalid("BoursoBank returned an invalid securities unit price"))?;
+    let fees = raw
+        .fees
+        .filter(|fees| *fees >= Decimal::ZERO)
+        .ok_or_else(|| invalid("BoursoBank returned invalid securities fees"))?;
+    if let Some(currency) = clean(raw.currency.as_deref())
+        && !currency.eq_ignore_ascii_case("EUR")
+    {
+        return Err(invalid(
+            "BoursoBank returned a securities transaction in a foreign currency",
+        ));
+    }
+    let ticker = match by_isin.get(&isin) {
+        Some(ticker) => ticker.clone(),
+        None => ticker_of(state, &isin).await?,
+    };
+    let kind = clean(raw.kind.as_deref()).map(|kind| kind.chars().take(100).collect());
+    Ok(PreparedSecuritiesTransaction {
+        external_id,
+        date,
+        description,
+        amount,
+        kind,
+        tx_type,
+        ticker,
+        isin,
+        quantity,
+        unit_price,
+        fees,
+    })
+}
+
+/// The ticker a trade is filed under: the position's own ticker when the account still holds the
+/// ISIN, else the ISIN resolver's answer, else the ISIN itself.
+async fn ticker_of(state: &AppState, isin: &str) -> Result<String, SyncError> {
+    let resolved = state.connectors.seams.isin.resolve(isin).await;
+    let candidate = if resolved.ticker.trim().is_empty() {
+        isin.to_owned()
+    } else {
+        resolved.ticker.trim().to_owned()
+    };
+    let ticker = if candidate.encode_utf16().count() > MAX_TICKER_LENGTH {
+        isin.to_owned()
+    } else {
+        candidate
+    };
+    if ticker.is_empty() || ticker.encode_utf16().count() > MAX_TICKER_LENGTH {
+        return Err(invalid(
+            "BoursoBank returned an invalid instrument identifier",
+        ));
+    }
+    Ok(ticker)
+}
+
 fn normalize_isin(raw: Option<&str>) -> Result<Option<String>, SyncError> {
     let Some(isin) = clean(raw) else {
         return Ok(None);
@@ -932,6 +1144,242 @@ fn invested_amount(
         invested += cost_basis;
     }
     invested
+}
+
+/// Daily prices for every instrument the import holds or traded, so the post-commit replay has
+/// something to value its days with. Each instrument is asked from its own first operation,
+/// outside any transaction and never fatal.
+async fn backfill_prices(state: &AppState, snapshot: &Snapshot, member_id: i64) {
+    let year_ago = {
+        let today = state.clock.today();
+        today.checked_sub_months(Months::new(12)).unwrap_or(today)
+    };
+    let mut first: BTreeMap<String, NaiveDate> = BTreeMap::new();
+    let mut conn = state.db.pool_handle();
+    for account in &snapshot.accounts {
+        let mut own: BTreeMap<String, NaiveDate> = BTreeMap::new();
+        for transaction in &account.securities_transactions {
+            note_first_day(&mut own, &transaction.ticker, transaction.date);
+        }
+        if matches!(
+            account.account_type,
+            AccountType::Pea | AccountType::CompteTitres
+        ) {
+            match stored_operations(&mut conn, &account.external_id, member_id).await {
+                Ok(stored) => {
+                    for (ticker, day) in stored {
+                        note_first_day(&mut own, &ticker, day);
+                    }
+                }
+                Err(e) => tracing::warn!(
+                    "BoursoBank: stored operations not read for the price backfill: {e}"
+                ),
+            }
+        }
+        let opened = own.values().min().copied().unwrap_or(year_ago);
+        for position in &account.positions {
+            let day = own
+                .get(&position.ticker.trim().to_uppercase())
+                .copied()
+                .unwrap_or(opened);
+            note_first_day(&mut own, &position.ticker, day);
+        }
+        for (key, day) in own {
+            note_first_day(&mut first, &key, day);
+        }
+    }
+    match crate::accounts::price_alias::aliases_of(&mut conn, member_id).await {
+        Ok(aliases) => {
+            let followed: Vec<(String, NaiveDate)> = first
+                .iter()
+                .filter_map(|(ticker, day)| {
+                    aliases.get(ticker).map(|target| (target.clone(), *day))
+                })
+                .collect();
+            for (target, day) in followed {
+                note_first_day(&mut first, &target, day);
+            }
+        }
+        Err(e) => tracing::warn!("BoursoBank price aliases unavailable for the backfill: {e}"),
+    }
+    let mut by_start: BTreeMap<NaiveDate, BTreeSet<String>> = BTreeMap::new();
+    for (ticker, day) in first {
+        by_start.entry(day).or_default().insert(ticker);
+    }
+    for (from, tickers) in by_start {
+        match state
+            .connectors
+            .seams
+            .price_backfill
+            .backfill(&tickers, from)
+            .await
+        {
+            Ok(saved) => tracing::info!(
+                "BoursoBank backfilled {saved} price(s) for {} instrument(s)",
+                tickers.len()
+            ),
+            Err(e) => tracing::warn!(
+                "BoursoBank price backfill failed; the reconstructed history will be shorter: {e}"
+            ),
+        }
+    }
+}
+
+async fn stored_operations(
+    conn: &mut DbHandle<'_>,
+    external_id: &str,
+    member_id: i64,
+) -> sqlx::Result<Vec<(String, NaiveDate)>> {
+    let Some(account) =
+        accounts::find_by_external_id_and_member(&mut *conn, external_id, member_id).await?
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(
+        transactions::find_synced_by_account(&mut *conn, account.id, None)
+            .await?
+            .into_iter()
+            .filter_map(|row| row.ticker.map(|ticker| (ticker, row.date)))
+            .collect(),
+    )
+}
+
+fn note_first_day(first: &mut BTreeMap<String, NaiveDate>, ticker: &str, day: NaiveDate) {
+    let ticker = ticker.trim().to_uppercase();
+    if ticker.is_empty() {
+        return;
+    }
+    first
+        .entry(ticker)
+        .and_modify(|first| *first = (*first).min(day))
+        .or_insert(day);
+}
+
+enum SecuritiesUpsert {
+    Update(Box<Transaction>),
+    Insert(Box<NewTransaction>),
+}
+
+fn securities_upsert(
+    account: &Account,
+    stored: Option<Transaction>,
+    tx: &PreparedSecuritiesTransaction,
+) -> SecuritiesUpsert {
+    let stored_key = format!("bourso:{}", tx.external_id);
+    let name = limit(Some(&tx.description), 100, &tx.ticker);
+    match stored {
+        None => {
+            let mut row =
+                NewTransaction::new(account.id, tx.date, tx.description.clone(), tx.amount);
+            row.external_id = Some(tx.external_id.clone());
+            row.external_transaction_id = Some(stored_key);
+            row.kind = tx.kind.clone();
+            row.tx_type = Some(tx.tx_type);
+            row.ticker = Some(tx.ticker.clone());
+            row.name = Some(name);
+            row.quantity = Some(tx.quantity);
+            row.price_per_unit = Some(tx.unit_price);
+            row.fees = Some(tx.fees);
+            row.native_currency = "EUR".to_owned();
+            row.budget_neutral = true;
+            SecuritiesUpsert::Insert(Box::new(row))
+        }
+        Some(mut row) => {
+            row.external_id = Some(tx.external_id.clone());
+            row.external_transaction_id = Some(stored_key);
+            row.date = tx.date;
+            row.description = tx.description.clone();
+            row.amount = tx.amount;
+            row.kind = tx.kind.clone();
+            row.tx_type = Some(tx.tx_type);
+            row.ticker = Some(tx.ticker.clone());
+            row.name = Some(name);
+            row.quantity = Some(tx.quantity);
+            row.price_per_unit = Some(tx.unit_price);
+            row.fees = Some(tx.fees);
+            row.native_currency = "EUR".to_owned();
+            row.budget_neutral = true;
+            SecuritiesUpsert::Update(Box::new(row))
+        }
+    }
+}
+
+/// Reconciles a securities account's complete notice history: rows are matched by their stable
+/// notice identifier (or by content when an older row had another identifier), updated in place
+/// so a member's category survives, and rows the provider no longer reports are removed.
+async fn sync_securities_transactions(
+    conn: &mut DbHandle<'_>,
+    account: &Account,
+    rows: &[PreparedSecuritiesTransaction],
+    today: NaiveDate,
+    now: DateTime<Utc>,
+) -> JobResult<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let from = rows
+        .iter()
+        .map(|transaction| transaction.date)
+        .min()
+        .unwrap_or(today);
+    let mut order: Vec<&str> = Vec::new();
+    let mut reported: HashMap<&str, &PreparedSecuritiesTransaction> = HashMap::new();
+    for tx in rows {
+        let id = tx.external_id.as_str();
+        if reported.insert(id, tx).is_none() {
+            order.push(id);
+        }
+    }
+    let stored = transactions::find_synced_by_account(&mut *conn, account.id, None).await?;
+    let mut stored_by_id: HashMap<String, Transaction> = HashMap::new();
+    let mut obsolete_rows = Vec::new();
+    for row in stored {
+        if let Some(id) = row.external_id.clone()
+            && reported.contains_key(id.as_str())
+        {
+            stored_by_id.insert(id, row);
+            continue;
+        }
+        // A row older than the window this sync covered is not gone: it only fell
+        // out of the five-year notice horizon, so it is kept.
+        if row.date >= from && row.date <= today {
+            obsolete_rows.push(row);
+        }
+    }
+    let mut obsolete = StoredByContent::of(obsolete_rows);
+    let mut upserts = Vec::with_capacity(order.len());
+    for id in order {
+        let tx = reported[id];
+        let stored = stored_by_id
+            .remove(id)
+            .or_else(|| obsolete.take(tx.date, tx.amount, &tx.description));
+        upserts.push(securities_upsert(account, stored, tx));
+    }
+    let leftover = obsolete.left();
+    let removed = leftover.len();
+    for row in leftover {
+        transactions::delete(&mut *conn, row.id).await?;
+    }
+    let mut inserted = 0usize;
+    let mut updated = 0usize;
+    for upsert in upserts {
+        match upsert {
+            SecuritiesUpsert::Update(row) => {
+                let read_category = row.category_id;
+                transactions::update_synced(&mut *conn, &row, read_category).await?;
+                updated += 1;
+            }
+            SecuritiesUpsert::Insert(row) => {
+                transactions::insert(&mut *conn, &row, now).await?;
+                inserted += 1;
+            }
+        }
+    }
+    tracing::info!(
+        "BoursoBank securities history: {inserted} inserted, {updated} updated, {removed} removed transaction(s) on account {}",
+        account.id
+    );
+    Ok(())
 }
 
 /// An IBAN of a valid shape whose mod-97 checksum holds.
@@ -1038,6 +1486,7 @@ async fn upsert_account(
         return Ok(());
     };
     let now = state.clock.now();
+    let today = state.clock.today();
     let iban = data.iban.clone().filter(|i| !i.trim().is_empty());
     let account = match existing {
         Some(account) if accounts::kept_by_hand(&account, PROVIDER) => return Ok(()),
@@ -1078,6 +1527,14 @@ async fn upsert_account(
         now,
     )
     .await?;
+    sync_securities_transactions(
+        &mut *conn,
+        &account,
+        &data.securities_transactions,
+        today,
+        now,
+    )
+    .await?;
     let drafts: Vec<HoldingDraft> = data
         .positions
         .iter()
@@ -1096,7 +1553,6 @@ async fn upsert_account(
         })
         .collect();
     holdings::replace_all(&mut *conn, account.id, &drafts, now).await?;
-    let today = state.clock.today();
     match data.invested_amount_eur {
         Some(invested) => {
             snapshots::upsert(
