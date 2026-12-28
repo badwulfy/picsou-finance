@@ -24,6 +24,7 @@ def notice_list(*days):
 class KnownHistoryTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         main._NOTICE_CACHE.clear()
+        main._EMPTY_LIFE_WALKS.clear()
 
     async def test_only_notices_newer_than_the_stored_ones_are_downloaded(self):
         starts, downloads = [], []
@@ -44,6 +45,20 @@ class KnownHistoryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(downloads, ["2026-10-01"])
         # One window, as wide as those of a full read.
         self.assertEqual(starts, ["15/11/2024"])
+
+    async def test_a_contract_without_payments_is_not_walked_back_again(self):
+        asked = []
+
+        def handler(request):
+            asked.append(request.url.params["FiltersLifeInsuranceType[fromDate]"])
+            return httpx.Response(200, text="<table data-documents-list></table>")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await main._fetch_life_operations(client, "a1", today=_TODAY)
+            first = len(asked)
+            await main._fetch_life_operations(client, "a1", today=_TODAY)
+        self.assertGreater(first, 1)
+        self.assertEqual(len(asked), first + 1)
 
     async def test_a_known_iban_is_not_read_again_and_movements_start_at_the_known_day(self):
         iban = mock.AsyncMock()

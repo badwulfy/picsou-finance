@@ -3,6 +3,7 @@
 //! content key); a legacy row of the same content is kept as it is, its category included,
 //! instead of a new row.
 
+use crate::ledger::model::AccountType;
 use std::collections::{HashMap, HashSet};
 
 use crate::db::DbHandle;
@@ -172,7 +173,10 @@ pub async fn import(
         }
         // A payment into a BoursoBank life-insurance contract (the sidecar's `av_` rows, read
         // from its documents) is money the member put in, not spending or income to budget.
-        if provider == SidecarProvider::Bourso && external_id.starts_with("av_") {
+        if provider == SidecarProvider::Bourso
+            && account.account_type == AccountType::AssuranceVie
+            && external_id.starts_with("av_")
+        {
             row.tx_type = Some(TransactionType::Deposit);
             row.budget_neutral = true;
         }

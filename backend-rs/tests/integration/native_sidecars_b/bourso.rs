@@ -3984,3 +3984,20 @@ async fn an_outage_on_the_documents_keeps_the_balances() {
     assert_eq!(pea["transactionWarning"], json!("TRANSACTIONS_UNAVAILABLE"));
     assert!(!pea["balanceEur"].is_null());
 }
+
+#[test]
+fn a_payment_dated_in_words_after_le_is_read() {
+    let operation = parse_life_document_lines(
+        &[
+            "Versement libre le 15 mars 2019",
+            " Montant net investi: 1 000,00 Euros",
+        ]
+        .map(str::to_owned),
+    )
+    .unwrap()
+    .expect("a payment");
+    assert_eq!(
+        operation.date,
+        NaiveDate::from_ymd_opt(2019, 3, 15).unwrap()
+    );
+}

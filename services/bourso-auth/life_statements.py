@@ -23,7 +23,7 @@ from transaction_notices import (
 )
 
 LIFE_STATEMENT_TYPE = "status_life_insurance"
-# No statement is looked for before this year.
+# The newest windows are all asked, even without a statement.
 RECENT_WINDOWS = 4
 _LINK_PATH = "/services/api/files/lifeinsurance-document.phtml"
 _MAX_STREAM_BYTES = 4_000_000
@@ -75,6 +75,7 @@ def life_statement_windows(today: date) -> list[tuple[date, date]]:
     """Newest first, back to 2010. Past the [`RECENT_WINDOWS`] newest, the caller
     stops at the first window that holds no statement."""
     return list(reversed(life_history_windows(today)))
+
 
 def _literal(raw: bytes) -> str:
     raw = re.sub(rb"\\([0-7]{1,3})", lambda m: bytes([int(m.group(1), 8) & 0xFF]), raw)

@@ -891,6 +891,7 @@ type LifeCache = DocumentCache<Option<LifeOperation>>;
 /// The last complete statement walk of an account: the day it ran and what it read.
 type StatementWalks = Arc<Mutex<HashMap<String, (NaiveDate, Vec<BalancePointPayload>)>>>;
 const STATEMENT_WALK_DAYS: i64 = 30;
+const EMPTY_WALK_OVERLAP_DAYS: u64 = 14;
 
 #[derive(Clone)]
 pub struct NativeBourso {
@@ -904,6 +905,9 @@ pub struct NativeBourso {
     /// Parsed situation statements by account and day.
     statement_cache: StatementCache,
     statement_walks: StatementWalks,
+    /// The day a full read of a contract's payments last found none: nothing is stored to read
+    /// from, so this stands in for `transactionsSince`.
+    empty_life_walks: Arc<Mutex<HashMap<String, NaiveDate>>>,
 }
 
 impl Default for NativeBourso {
@@ -929,6 +933,7 @@ impl NativeBourso {
             life_cache: Arc::new(Mutex::new(HashMap::new())),
             statement_cache: Arc::new(Mutex::new(HashMap::new())),
             statement_walks: Arc::new(Mutex::new(HashMap::new())),
+            empty_life_walks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -2184,6 +2189,12 @@ impl NativeBourso {
         Ok(bytes.to_vec())
     }
 
+    async fn remember_empty_life_walk(&self, account_id: &str, today: NaiveDate) {
+        let mut walks = self.empty_life_walks.lock().await;
+        evict_when_full(&mut walks, account_id);
+        walks.insert(account_id.to_owned(), today);
+    }
+
     async fn fetch_life_operations(
         &self,
         session: &SessionClient,
@@ -2191,6 +2202,15 @@ impl NativeBourso {
         since: Option<NaiveDate>,
     ) -> Result<Vec<MovementTransaction>, NativeError> {
         let today = self.today();
+        let since = match since {
+            Some(since) => Some(since),
+            None => self
+                .empty_life_walks
+                .lock()
+                .await
+                .get(account_id)
+                .and_then(|walked| walked.checked_sub_days(Days::new(EMPTY_WALK_OVERLAP_DAYS))),
+        };
         // A window as wide as a full read's is asked, since BoursoBank returns nothing
         // for some narrow ones; rows older than `since` are then not downloaded.
         let query_from = since.and_then(|since| {
@@ -2232,6 +2252,7 @@ impl NativeBourso {
             documents.retain(|row| row.date.to_string() >= since);
         }
         if documents.is_empty() {
+            self.remember_empty_life_walk(account_id, today).await;
             return Ok(Vec::new());
         }
         let keys: Vec<String> = documents
@@ -2293,6 +2314,9 @@ impl NativeBourso {
             operations.len().saturating_sub(downloaded_count),
             pages
         );
+        if operations.is_empty() {
+            self.remember_empty_life_walk(account_id, today).await;
+        }
         Ok(fingerprint_life_operations(operations)
             .into_iter()
             .filter_map(|operation| {

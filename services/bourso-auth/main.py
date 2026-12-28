@@ -133,6 +133,10 @@ _STATEMENT_CACHE: dict[str, dict[date, dict[str, Any]]] = {}
 # The last complete statement walk of an account: the day it ran and what it read.
 _STATEMENT_WALKS: dict[str, tuple[date, list[dict[str, Any]]]] = {}
 STATEMENT_WALK_DAYS = 30
+# The day a full read of a contract's payments last found none: nothing is stored
+# to read from, so this stands in for `transactionsSince`.
+_EMPTY_LIFE_WALKS: dict[str, date] = {}
+EMPTY_WALK_OVERLAP_DAYS = 14
 _MAX_NOTICE_CACHE_ACCOUNTS = 64
 DOCUMENTS_PATH = "/documents/bourse/"
 NOTICE_DOCUMENT_TYPES = ("FAM_PEA", "FAM_AO")
@@ -1108,10 +1112,18 @@ async def _fetch_life_operation_pdf(client: httpx.AsyncClient, href: str) -> byt
     return response.content
 
 
+def _remember_empty_life_walk(account_id: str, today: date) -> None:
+    if len(_EMPTY_LIFE_WALKS) >= _MAX_NOTICE_CACHE_ACCOUNTS and account_id not in _EMPTY_LIFE_WALKS:
+        _EMPTY_LIFE_WALKS.pop(next(iter(_EMPTY_LIFE_WALKS)), None)
+    _EMPTY_LIFE_WALKS[account_id] = today
+
+
 async def _fetch_life_operations(
     client: httpx.AsyncClient, account_id: str, *, today: date | None = None, since: date | None = None
 ) -> list[dict[str, Any]]:
     today = today or date.today()
+    if since is None and account_id in _EMPTY_LIFE_WALKS:
+        since = _EMPTY_LIFE_WALKS[account_id] - timedelta(days=EMPTY_WALK_OVERLAP_DAYS)
     # A window as wide as a full read's is asked, since BoursoBank returns nothing
     # for some narrow ones; rows older than `since` are then not downloaded.
     query_from = None
@@ -1151,6 +1163,7 @@ async def _fetch_life_operations(
     if since is not None:
         documents = [row for row in documents if row["date"] >= since.isoformat()]
     if not documents:
+        _remember_empty_life_walk(account_id, today)
         return []
 
     slots = _cache_slots(
@@ -1194,6 +1207,8 @@ async def _fetch_life_operations(
         len(operations) - downloaded_count,
         pages,
     )
+    if not operations:
+        _remember_empty_life_walk(account_id, today)
     return fingerprint_life_operations(operations)
 
 

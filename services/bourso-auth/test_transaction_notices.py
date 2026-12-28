@@ -201,6 +201,12 @@ class NoticeListTest(TestCase):
         self.assertEqual(operation["amount"], Decimal("1000.00"))
         self.assertEqual(fingerprint_life_operations([operation])[0]["externalId"], "av_e39e4d4b122fcd22a2ce0e70812e04ed")
 
+    def test_a_payment_dated_in_words_after_le_is_read(self):
+        operation = parse_life_document_lines(
+            ["Versement libre le 15 mars 2019", " Montant net investi: 1 000,00 Euros"]
+        )
+        self.assertEqual(operation["date"], "2019-03-15")
+
     def test_life_insurance_history_reaches_back_to_2010(self):
         windows = life_history_windows(date(2026, 12, 28))
         self.assertEqual(windows[0][0], date(2010, 1, 1))

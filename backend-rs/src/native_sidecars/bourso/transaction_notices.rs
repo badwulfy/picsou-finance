@@ -1344,9 +1344,8 @@ pub(super) fn life_french_month(raw: &str) -> Option<u32> {
 
 fn parse_life_date(text: &str) -> Result<NaiveDate, NoticeError> {
     for prefix in ["Date d'effet", "en date du", r"\ble"] {
-        let escaped = regex::escape(prefix);
         let word = Regex::new(&format!(
-            r"(?i){escaped}\s*:?\s*(\d{{1,2}})\s+([A-Za-zéû]+)\s+(\d{{4}})"
+            r"(?i){prefix}\s*:?\s*(\d{{1,2}})\s+([A-Za-zéû]+)\s+(\d{{4}})"
         ))
         .expect("life date regex");
         if let Some(cap) = word.captures(text)
@@ -1360,7 +1359,7 @@ fn parse_life_date(text: &str) -> Result<NaiveDate, NoticeError> {
             return Ok(date);
         }
         let numeric = Regex::new(&format!(
-            r"(?i){escaped}\s*:?\s*(\d{{2}})/(\d{{2}})/(\d{{4}})"
+            r"(?i){prefix}\s*:?\s*(\d{{2}})/(\d{{2}})/(\d{{4}})"
         ))
         .expect("life numeric date regex");
         if let Some(cap) = numeric.captures(text)
