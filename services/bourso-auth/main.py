@@ -101,6 +101,9 @@ APP_VALIDATION_TIMEOUT_SECONDS = 120
 APP_VALIDATION_POLL_SECONDS = 2.0
 REQUEST_TIMEOUT_SECONDS = 30.0
 MAX_MOVEMENT_PAGES = 20
+# Current accounts keep the 90-day window; savings accounts are backfilled over five years.
+SAVINGS_HISTORY_DAYS = 5 * 365 + 1
+SAVINGS_TYPES = {"SAVINGS", "LEP", "LIVRET_A", "LDDS", "LIVRET_JEUNE", "PEL", "CEL"}
 # A securities account's full notice history is walked in date windows. Each
 # page holds at most 20 notices; the caps stop a looping pagination or a
 # runaway account without silently truncating a plausible history.
@@ -731,11 +734,15 @@ def _same_origin_url(value: str, base: str) -> str:
 
 
 async def _fetch_operations(
-    client: httpx.AsyncClient, account_href: str, *, today: date | None = None
+    client: httpx.AsyncClient,
+    account_href: str,
+    *,
+    today: date | None = None,
+    days: int = 90,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Fetch at most 20 pages of booked current-account or livret movements."""
     today = today or date.today()
-    from_date = today - timedelta(days=90)
+    from_date = today - timedelta(days=days)
     account_url = _same_origin_url(account_href, BASE_URL)
     if urlsplit(account_url).path.rstrip("/").endswith("/mouvements"):
         raise ValueError("Expected an account card URL")
@@ -800,8 +807,11 @@ async def _read_history(
     if entry["iban"] is None:
         # Fixed code only: the URL and the page carry the account id and the IBAN.
         log.warning("BoursoBank IBAN: IBAN_UNAVAILABLE")
+    days = SAVINGS_HISTORY_DAYS if entry["type"] in SAVINGS_TYPES else 90
     try:
-        entry["transactions"], truncated = await _fetch_operations(client, href, today=today)
+        entry["transactions"], truncated = await _fetch_operations(
+            client, href, today=today, days=days
+        )
         if truncated:
             entry["transactionWarning"] = "TRANSACTIONS_INCOMPLETE"
             log.warning("BoursoBank transaction history: TRANSACTIONS_INCOMPLETE")

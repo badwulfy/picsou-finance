@@ -299,6 +299,23 @@ class CollectAccountsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(lep.transactions), 2)
         self.assertEqual(lep.positions, [])
 
+    async def test_savings_backfills_five_years_while_checking_keeps_ninety_days(self):
+        normal_handler = default_handler()
+        from_dates = {}
+
+        def handler(request):
+            if request.url.path.endswith("/mouvements"):
+                from_dates[request.url.path] = request.url.params.get("movementSearch[fromDate]")
+            return normal_handler(request)
+
+        async with build_client(handler) as client:
+            await _collect_accounts(client, today=TODAY)
+
+        checking_path = "/compte/cav/e2f509c466f5294f15abd873dbbf8a62/mouvements"
+        savings_path = "/compte/epargne/ldd/a8a23172b7e7c91c538831578242112e/mouvements"
+        self.assertEqual(from_dates[checking_path], "08/07/2026")
+        self.assertEqual(from_dates[savings_path], "06/10/2021")
+
     async def test_every_livret_has_its_transactions_and_iban_harvested(self):
         # Issue #167: only CHECKING and LEP used to read /mouvements, so a
         # Livret A, an LDDS or a Livret Bourso+ synced its balance and no history.

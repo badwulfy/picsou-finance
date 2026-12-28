@@ -55,9 +55,12 @@ skipped — and *counted*, logged and listed in the Sync tab (see
 [Skipped accounts](#skipped-accounts)), because a connector that quietly drops
 accounts is indistinguishable from one that is broken.
 
-**Current-account and livret transactions** are fetched from each dashboard
-card's own `/mouvements` page, for the last 90 days, and its IBAN from the RIB
-page at `/compte/<id>/rib`.
+**Current-account transactions** are fetched from each dashboard card's own
+`/mouvements` page for the last 90 days; **livrets and other savings accounts**
+use the same page over the **last five years**, so their ledger and reconstructed
+curve cover the full available savings history. The account's IBAN comes from
+the RIB page at `/compte/<id>/rib`. Assurance-vie contracts stay holdings-only:
+BoursoBank exposes no operation-history endpoint for them.
 Every synced current-account and livret card (the banking and savings sections)
 gets both; loan, insurance, children's and third-party cards are skipped earlier,
 by `parse_dashboard`, and get neither request. Within what is synced the gate is
