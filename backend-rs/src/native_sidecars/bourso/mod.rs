@@ -741,6 +741,8 @@ pub fn same_origin_url(value: &str, base: &str, expected_origin: &str) -> Result
 
 #[derive(Clone)]
 pub struct NativeBourso {
+    /// Savings books whose five years were read since the process started.
+    backfilled_savings: Arc<Mutex<HashSet<String>>>,
     config: BoursoConfig,
     pending: Arc<Mutex<PendingMap>>,
 }
@@ -763,6 +765,7 @@ impl NativeBourso {
     pub fn with_config(config: BoursoConfig) -> Self {
         Self {
             config,
+            backfilled_savings: Arc::default(),
             pending: Arc::new(Mutex::new(PendingMap::default())),
         }
     }
@@ -1604,7 +1607,7 @@ impl NativeBourso {
             // Fixed code only: the URL and the page carry the account id and the IBAN.
             _ => tracing::warn!("BoursoBank IBAN: IBAN_UNAVAILABLE"),
         }
-        let days = if matches!(
+        let backfill = matches!(
             entry.account_type,
             AccountKind::Savings
                 | AccountKind::Lep
@@ -1613,16 +1616,16 @@ impl NativeBourso {
                 | AccountKind::LivretJeune
                 | AccountKind::Pel
                 | AccountKind::Cel
-        ) {
-            SAVINGS_HISTORY_DAYS
-        } else {
-            90
-        };
+        ) && !self.backfilled_savings.lock().await.contains(href);
+        let days = if backfill { SAVINGS_HISTORY_DAYS } else { 90 };
         match self
             .fetch_operations_with_days(session, href, None, days)
             .await
         {
             Ok((txs, truncated)) => {
+                if backfill {
+                    self.backfilled_savings.lock().await.insert(href.to_owned());
+                }
                 entry.transactions = txs;
                 if truncated {
                     entry.transaction_warning = Some("TRANSACTIONS_INCOMPLETE".to_owned());

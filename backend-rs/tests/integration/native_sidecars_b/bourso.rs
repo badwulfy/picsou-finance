@@ -3400,7 +3400,8 @@ async fn savings_accounts_keep_movements_older_than_the_ninety_days_of_a_current
         .with_priority(1)
         .mount(&server)
         .await;
-    let response = bourso_for_server(&server)
+    let bourso = bourso_for_server(&server);
+    let response = bourso
         .call(
             Method::POST,
             "/accounts",
@@ -3419,4 +3420,21 @@ async fn savings_accounts_keep_movements_older_than_the_ninety_days_of_a_current
     };
     assert_eq!(movements("CHECKING"), Some(0));
     assert_eq!(movements("LDDS"), Some(2));
+
+    // Once read, the five years are not asked again: the old rows are filtered out.
+    let again = bourso
+        .call(
+            Method::POST,
+            "/accounts",
+            Some(json!({ "sessionState": valid_session_state("127.0.0.1") })),
+        )
+        .await
+        .unwrap();
+    let ldds = again["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["type"] == json!("LDDS"))
+        .unwrap();
+    assert_eq!(ldds["transactions"].as_array().map(Vec::len), Some(0));
 }

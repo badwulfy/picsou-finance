@@ -810,7 +810,7 @@ proves it:
   pocket; non-EUR pockets import no transactions at all, so their ledger is empty and nothing
   is drawn for them. Covered by the member-wide sweep, and right after a first import is
   confirmed.
-- **BoursoBank** (`bourso_` prefix, per-job sweep): bourso-bank.md:34,59-60 — 90 days of
+- **BoursoBank** (`bourso_` prefix, per-job sweep): bourso-bank.md "Cash transaction history" — 90 days of
   transactions per account from its own `/mouvements` page; aggregated third-party accounts are
   excluded entirely, so they have no account row and no ledger to walk.
 - **Fortuneo**: its own post-commit pass (`ft_` prefix), scoped to accounts whose ledger was

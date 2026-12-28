@@ -19,6 +19,7 @@ from fastapi import HTTPException
 
 from accounts_parser import AccountsFormatError
 from fixtures import DASHBOARD_HTML, MOVEMENTS_HTML, PER_HTML, PER_ID, RIB_HTML, dashboard_with_per
+import main
 from main import (
     BASE_URL,
     AccountsRequest,
@@ -292,6 +293,7 @@ class CollectAccountsTest(unittest.IsolatedAsyncioTestCase):
                 from_dates[request.url.path] = request.url.params.get("movementSearch[fromDate]")
             return normal_handler(request)
 
+        main._BACKFILLED_SAVINGS.clear()
         async with build_client(handler) as client:
             await _collect_accounts(client, today=TODAY)
 
@@ -299,6 +301,10 @@ class CollectAccountsTest(unittest.IsolatedAsyncioTestCase):
         savings_path = "/compte/epargne/ldd/a8a23172b7e7c91c538831578242112e/mouvements"
         self.assertEqual(from_dates[checking_path], "08/07/2026")
         self.assertEqual(from_dates[savings_path], "06/10/2021")
+        # Once read, the five years are not asked again.
+        async with build_client(handler) as client:
+            await _collect_accounts(client, today=TODAY)
+        self.assertEqual(from_dates[savings_path], "08/07/2026")
 
     async def test_every_livret_has_its_transactions_and_iban_harvested(self):
         # Issue #167: only CHECKING and LEP used to read /mouvements, so a

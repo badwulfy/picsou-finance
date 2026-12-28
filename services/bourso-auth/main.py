@@ -94,6 +94,9 @@ MAX_MOVEMENT_PAGES = 20
 # Current accounts keep the 90-day window; savings accounts are backfilled over five years.
 SAVINGS_HISTORY_DAYS = 5 * 365 + 1
 SAVINGS_TYPES = {"SAVINGS", "LEP", "LIVRET_A", "LDDS", "LIVRET_JEUNE", "PEL", "CEL"}
+# Savings books whose five years were read since the process started: the next
+# syncs go back to the usual window.
+_BACKFILLED_SAVINGS: set[str] = set()
 # The optional history reads (IBAN and movements of every current account and
 # livret) may only use what is left of this budget, counted from the start of
 # the accounts read. It leaves 30 s of margin under the backend's 90 s /accounts
@@ -785,11 +788,14 @@ async def _read_history(
     if entry["iban"] is None:
         # Fixed code only: the URL and the page carry the account id and the IBAN.
         log.warning("BoursoBank IBAN: IBAN_UNAVAILABLE")
-    days = SAVINGS_HISTORY_DAYS if entry["type"] in SAVINGS_TYPES else 90
+    backfill = entry["type"] in SAVINGS_TYPES and href not in _BACKFILLED_SAVINGS
+    days = SAVINGS_HISTORY_DAYS if backfill else 90
     try:
         entry["transactions"], truncated = await _fetch_operations(
             client, href, today=today, days=days
         )
+        if backfill:
+            _BACKFILLED_SAVINGS.add(href)
         if truncated:
             entry["transactionWarning"] = "TRANSACTIONS_INCOMPLETE"
             log.warning("BoursoBank transaction history: TRANSACTIONS_INCOMPLETE")

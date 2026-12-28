@@ -59,7 +59,8 @@ accounts is indistinguishable from one that is broken.
 **Current-account transactions** are fetched from each dashboard card's own
 `/mouvements` page for the last 90 days; **livrets and other savings accounts**
 use the same page over the **last five years**, so their ledger and reconstructed
-curve cover the full available savings history. The account's IBAN comes from
+curve cover the full available savings history. The five years are read once per process; later
+syncs of the same book read 90 days, like a current account. The account's IBAN comes from
 the RIB page at `/compte/<id>/rib`. Assurance-vie contracts stay holdings-only:
 BoursoBank exposes no operation-history endpoint for them.
 Every synced current-account and livret card (the banking and savings sections)

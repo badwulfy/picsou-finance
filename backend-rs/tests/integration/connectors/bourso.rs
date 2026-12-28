@@ -1301,7 +1301,7 @@ async fn interrupted_syncs_become_retryable_failures() {
 #[tokio::test]
 async fn a_first_sync_draws_the_expected_history_curve() {
     // No older snapshot exists: completeness rests on the sidecar's own 90-day window
-    // (bourso-bank.md:34,59-60). The frozen clock is 2026-01-15; the walk must pin the exact
+    // (bourso-bank.md). The frozen clock is 2026-01-15; the walk must pin the exact
     // curve, because a wrong day is permanent (ON CONFLICT DO NOTHING).
     let mut account = checking("100");
     account["transactions"] = json!([
