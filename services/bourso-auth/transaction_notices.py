@@ -23,6 +23,8 @@ from urllib.parse import urlsplit
 from accounts_parser import FORMAT_CHANGED, INVALID_DATA, AccountsFormatError, parse_amount
 
 HISTORY_YEARS = 5
+# The oldest day payments are looked for: a floor chosen by hand, tied to no contract.
+LIFE_HISTORY_START = date(2010, 1, 1)
 # BoursoBank rejects a document-search window wider than two years. 700 days
 # keeps a margin under that limit, leap years included.
 HISTORY_WINDOW_DAYS = 700
@@ -70,6 +72,13 @@ def _parse_list_date(raw: str) -> date:
         raise AccountsFormatError(FORMAT_CHANGED, "Notice row carried an invalid date") from exc
 
 
+def _require_search_form(html: str, form: str) -> None:
+    """A table-less page is an empty window only if it is the documents search
+    itself; an error or maintenance page must not read as "no document"."""
+    if form not in html:
+        raise AccountsFormatError(FORMAT_CHANGED, "Documents page was not the documents search")
+
+
 def parse_notice_list(html: str) -> tuple[list[dict[str, str]], str | None]:
     """Parse one documents page (or a continuation fragment).
 
@@ -82,6 +91,7 @@ def parse_notice_list(html: str) -> tuple[list[dict[str, str]], str | None]:
         # document; an explicit range error still fails closed.
         if "intervalle de recherche est trop" in html.casefold():
             raise AccountsFormatError(FORMAT_CHANGED, "Notice list date window was refused")
+        _require_search_form(html, "FiltersTradingAccountDocumentsType")
         return [], None
 
     rows: list[dict[str, str]] = []
@@ -116,9 +126,9 @@ def _years_ago(day: date, years: int) -> date:
     return date(year, day.month, min(day.day, last_day))
 
 
-def history_windows(today: date, since: date | None = None) -> list[tuple[date, date]]:
-    """Non-overlapping windows covering the last five years, or from `since`."""
-    floor = _years_ago(today, HISTORY_YEARS)
+def _history_windows(
+    today: date, since: date | None, floor: date
+) -> list[tuple[date, date]]:
     start = max(floor, since) if since is not None else floor
     if start > today:
         return []
@@ -129,6 +139,16 @@ def history_windows(today: date, since: date | None = None) -> list[tuple[date, 
         windows.append((start, end))
         start = end + timedelta(days=1)
     return windows
+
+
+def history_windows(today: date, since: date | None = None) -> list[tuple[date, date]]:
+    """Non-overlapping windows covering the last five years, or from `since`."""
+    return _history_windows(today, since, _years_ago(today, HISTORY_YEARS))
+
+
+def life_history_windows(today: date, since: date | None = None) -> list[tuple[date, date]]:
+    """Life-insurance history reaches back to 2010."""
+    return _history_windows(today, since, LIFE_HISTORY_START)
 
 
 def is_notice_document_link(href: str) -> bool:
@@ -213,11 +233,13 @@ def _utf16_value(hex_value: str) -> str:
         return "\ufffd"
 
 
-def _parse_cmap(data: bytes) -> dict[int, str]:
+def _parse_cmap(data: bytes) -> tuple[int, dict[int, str]]:
     text = data.decode("latin1")
     mapping: dict[int, str] = {}
+    code_digits = 0
     for block in re.findall(r"beginbfchar(.*?)endbfchar", text, re.DOTALL):
         for source, target in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block):
+            code_digits = max(code_digits, len(source))
             mapping[int(source, 16)] = _utf16_value(target)
     for block in re.findall(r"beginbfrange(.*?)endbfrange", text, re.DOTALL):
         for match in re.finditer(
@@ -225,6 +247,7 @@ def _parse_cmap(data: bytes) -> dict[int, str]:
             block,
             re.DOTALL,
         ):
+            code_digits = max(code_digits, len(match.group(1)))
             start, end = int(match.group(1), 16), int(match.group(2), 16)
             if match.group(3) is not None:
                 for index, value in enumerate(re.findall(r"<([0-9A-Fa-f]+)>", match.group(3))):
@@ -234,7 +257,8 @@ def _parse_cmap(data: bytes) -> dict[int, str]:
                 base = int(match.group(4), 16)
                 for offset in range(end - start + 1):
                     mapping[start + offset] = chr(base + offset)
-    return mapping
+    code_bytes = max(1, (code_digits + 1) // 2)
+    return code_bytes, mapping
 
 
 def _balanced_dict_at(text: str, start: int) -> str | None:
@@ -254,7 +278,7 @@ def _balanced_dict_at(text: str, start: int) -> str | None:
     return None
 
 
-def _font_cmaps(page_text: str, objects: dict[int, tuple[bytes, bytes | None]]) -> dict[str, dict[int, str]]:
+def _font_cmaps(page_text: str, objects: dict[int, tuple[bytes, bytes | None]]) -> dict[str, tuple[int, dict[int, str]]]:
     font_dict_text: str | None = None
     font_marker = re.search(r"/Font\s*<<", page_text)
     if font_marker:
@@ -270,7 +294,7 @@ def _font_cmaps(page_text: str, objects: dict[int, tuple[bytes, bytes | None]]) 
                     font_dict_text = _balanced_dict_at(resources_text, marker.end() - 2)
     if not font_dict_text:
         return {}
-    cmaps: dict[str, dict[int, str]] = {}
+    cmaps: dict[str, tuple[int, dict[int, str]]] = {}
     for name, object_ref in re.findall(r"/([A-Za-z0-9]+)\s+(\d+)\s+0\s+R", font_dict_text):
         font = objects.get(int(object_ref))
         if font is None:
@@ -341,7 +365,7 @@ def _read_literal_string(data: bytes, start: int) -> tuple[bytes, int]:
     return bytes(output), index
 
 
-def _content_lines(content: bytes, cmaps: dict[str, dict[int, str]]) -> list[str]:
+def _content_lines(content: bytes, cmaps: dict[str, tuple[int, dict[int, str]]]) -> list[str]:
     tokens: list[tuple[str, Any]] = []
     index = 0
     length = len(content)
@@ -406,12 +430,13 @@ def _content_lines(content: bytes, cmaps: dict[str, dict[int, str]]) -> list[str
         current = []
 
     def decode_string(raw: bytes) -> str:
-        cmap = cmaps.get(font) if font else None
-        if not cmap:
+        cmap_entry = cmaps.get(font) if font else None
+        if not cmap_entry:
             return ""
+        code_bytes, cmap = cmap_entry
         text = []
-        for position in range(0, len(raw) - 1, 2):
-            code = (raw[position] << 8) | raw[position + 1]
+        for position in range(0, len(raw) - code_bytes + 1, code_bytes):
+            code = int.from_bytes(raw[position : position + code_bytes], "big")
             text.append(cmap.get(code, "\ufffd"))
         return "".join(text)
 
@@ -545,32 +570,6 @@ def _parse_notice_date(raw: str) -> date:
         return date(year, month, day)
     except ValueError as exc:
         raise AccountsFormatError(FORMAT_CHANGED, "Notice carried an invalid execution date") from exc
-
-
-_DIAGNOSTIC_KEYWORDS = (
-    "ACHAT", "VENTE", "VERSEMENT", "RETRAIT", "SOUSCRIPTION", "RACHAT",
-    "ARBITRAGE", "DIVIDENDE", "COUPON", "INTERET", "FRAIS", "TAXE", "TTF",
-    "OPERATION", "AVIS", "BOURSE", "PEA", "TITRES", "ESPECES", "COMPTANT",
-    "REMBOURSEMENT", "TRANSFERT", "MOUVEMENT", "CREDIT", "DEBIT", "ORDRE",
-    "EXECUTION", "NEGOCIATION", "ECHANGE", "ATTRIBUTION", "LIQUIDATION",
-    "MONTANT", "COMMISSION", "NET", "BRUT", "DEVISE", "DEVIS", "CONTRE",
-    "VALEUR", "COURS", "CHANGE", "TAUX", "TOTAL",
-)
-
-
-def notice_keyword_lines(raw_lines: list[str], limit: int = 12) -> list[str]:
-    """Safe labels for a rejected notice: financial keywords, no numbers."""
-    matches: list[str] = []
-    for raw in raw_lines:
-        cleaned = _token_text(raw)
-        if not cleaned or len(cleaned) > 80 or any(ch.isdigit() for ch in cleaned):
-            continue
-        upper = cleaned.upper()
-        if any(keyword in upper for keyword in _DIAGNOSTIC_KEYWORDS):
-            matches.append(cleaned[:80])
-            if len(matches) >= limit:
-                break
-    return matches
 
 
 def parse_notice_lines(raw_lines: list[str]) -> dict[str, Any]:
@@ -741,4 +740,156 @@ def fingerprint_notices(notices: list[dict[str, Any]]) -> list[dict[str, Any]]:
         seen[material] = occurrence + 1
         digest = hashlib.sha256(f"{material}|{occurrence}".encode()).hexdigest()[:32]
         identified.append({**notice, "externalId": f"nb_{digest}"})
+    return identified
+
+
+# ─── Life-insurance amendment documents ─────────────────────────────────────
+
+LIFE_DOCUMENTS_PATH = "/documents/assurance-vie/"
+LIFE_DOCUMENT_TYPES = (
+    "amendments_life_insurance",
+    "payments_life_insurance",
+)
+_LIFE_LINK_PATH = "/services/api/files/lifeinsurance-document-amendment.phtml"
+_LIFE_FRENCH_MONTHS = {
+    "janvier": 1, "février": 2, "fevrier": 2, "mars": 3, "avril": 4,
+    "mai": 5, "juin": 6, "juillet": 7, "août": 8, "aout": 8,
+    "septembre": 9, "octobre": 10, "novembre": 11, "décembre": 12, "decembre": 12,
+}
+
+
+def is_life_amendment_link(href: str) -> bool:
+    target = urlsplit(href)
+    if (
+        target.scheme != "https"
+        or target.hostname not in {"clients.boursobank.com", "api.boursobank.com"}
+        or target.username is not None
+        or target.password is not None
+        or target.port not in (None, 443)
+        or target.path != _LIFE_LINK_PATH
+        or target.fragment
+    ):
+        return False
+    return bool(re.search(r"(?:^|[?&])operationId=[^&]+", target.query))
+
+
+def parse_life_document_list(html: str) -> tuple[list[dict[str, str]], str | None]:
+    if not _DOCUMENTS_TABLE_RE.search(html):
+        if "intervalle de recherche est trop" in html.casefold():
+            raise AccountsFormatError(FORMAT_CHANGED, "Life-insurance date window was refused")
+        _require_search_form(html, "FiltersLifeInsuranceType")
+        return [], None
+    rows: list[dict[str, str]] = []
+    row_blocks = _ROW_RE.findall(html)
+    if len(row_blocks) != len(_ANY_ROW_RE.findall(html)):
+        raise AccountsFormatError(FORMAT_CHANGED, "Life-insurance list carried an unreadable row")
+    for block in row_blocks:
+        href_match = re.search(
+            r'href="([^"]*lifeinsurance-document(?:-amendment\.phtml|\.phtml\?docType=status_life_insurance)[^"]*)"',
+            block,
+            re.IGNORECASE,
+        )
+        if not href_match:
+            continue
+        date_cell = _DATE_CELL_RE.search(block)
+        if not date_cell:
+            raise AccountsFormatError(FORMAT_CHANGED, "Life-insurance row omitted its date")
+        title_match = re.search(r'<a[^>]*title="([^"]+)"', block, re.IGNORECASE | re.DOTALL)
+        title = _strip(title_match.group(1)) if title_match else ""
+        if title.endswith("(nouvelle fenêtre)"):
+            title = title[: -len("(nouvelle fenêtre)")].strip()
+        rows.append(
+            {
+                "date": _parse_list_date(date_cell.group(1)).isoformat(),
+                "title": title[:255],
+                "href": html_module.unescape(href_match.group(1)),
+            }
+        )
+    next_match = _NEXT_URL_RE.search(html)
+    next_url = html_module.unescape(next_match.group(1)).strip() if next_match else None
+    return rows, next_url or None
+
+
+def _parse_life_date(text: str) -> date:
+    for prefix in (r"Date d'effet", r"en date du", r"\ble"):
+        match = re.search(
+            rf"{prefix}\s*:?\s*(\d{{1,2}})\s+([A-Za-zéû]+)\s+(\d{{4}})",
+            text,
+            re.IGNORECASE,
+        )
+        if match:
+            month = _LIFE_FRENCH_MONTHS.get(match.group(2).casefold())
+            if month:
+                try:
+                    return date(int(match.group(3)), month, int(match.group(1)))
+                except ValueError:
+                    pass
+        numeric = re.search(
+            rf"{prefix}\s*:?\s*(\d{{2}})/(\d{{2}})/(\d{{4}})",
+            text,
+            re.IGNORECASE,
+        )
+        if numeric:
+            day, month, year = (int(part) for part in numeric.groups())
+            try:
+                return date(year, month, day)
+            except ValueError:
+                pass
+    raise AccountsFormatError(FORMAT_CHANGED, "Life-insurance document carried no operation date")
+
+
+def parse_life_document_lines(raw_lines: list[str]) -> dict[str, Any] | None:
+    text = " ".join("".join(raw_lines).split())
+    upper = text.upper()
+    if "VERSEMENT" not in upper:
+        # Arbitrages, dividend distributions and other non-payment amendments
+        # do not move external money; they are not part of the ledger import.
+        return None
+    trade_date = _parse_life_date(text)
+    amount_match = re.search(
+        r"Montant net investi\s*:\s*([\d\s\u00a0\u202f.,]+)\s*Euros",
+        text,
+        re.IGNORECASE,
+    ) or re.search(
+        r"Montant brut versé\s*:\s*([\d\s\u00a0\u202f.,]+)\s*Euros",
+        text,
+        re.IGNORECASE,
+    )
+    if not amount_match:
+        # Profile reallocations and other non-payment amendments can mention
+        # "versement" in their generic text without carrying a paid amount.
+        return None
+    amount = parse_amount(amount_match.group(1))
+    if amount is None or amount <= 0:
+        raise AccountsFormatError(INVALID_DATA, "Life-insurance document carried an invalid amount")
+    return {
+        "date": trade_date.isoformat(),
+        "description": "Versement assurance vie",
+        "amount": amount,
+        "kind": "VERSEMENT",
+        "txType": "DEPOSIT",
+        "currency": "EUR",
+    }
+
+
+def parse_life_document(raw: bytes) -> dict[str, Any] | None:
+    return parse_life_document_lines(extract_pdf_lines(raw))
+
+
+def fingerprint_life_operations(operations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def material(item: dict[str, Any]) -> str:
+        return "|".join(
+            "" if item.get(field) is None else str(item[field])
+            for field in ("date", "amount", "kind", "description")
+        )
+
+    ordered = sorted(operations, key=lambda item: (material(item), item.get("date", "")))
+    seen: dict[str, int] = {}
+    identified: list[dict[str, Any]] = []
+    for operation in ordered:
+        key = material(operation)
+        occurrence = seen.get(key, 0)
+        seen[key] = occurrence + 1
+        digest = hashlib.sha256(f"{key}|{occurrence}".encode()).hexdigest()[:32]
+        identified.append({**operation, "externalId": f"av_{digest}"})
     return identified

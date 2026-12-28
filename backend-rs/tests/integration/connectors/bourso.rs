@@ -624,6 +624,110 @@ async fn an_invalid_iban_matches_nothing_and_a_deleted_alias_is_not_resurrected(
     );
 }
 
+fn life_with_history(history: Value) -> Value {
+    let mut contract = life(
+        vec![position(Some("IE00BYX2JD69"), "1rASUSW", "10", "1000.00")],
+        "1000.00",
+        "0",
+        Some(1),
+    );
+    contract["balanceHistory"] = history;
+    contract
+}
+
+async fn past_points(app: &TestApp) -> Vec<(String, Decimal, Decimal)> {
+    picsou::db::query_as(
+        "SELECT CAST(date AS TEXT), balance, invested_amount FROM balance_snapshot \
+         WHERE date < '2021-01-01' ORDER BY date",
+    )
+    .fetch_all(&app.state.db)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn statement_history_fills_the_empty_past_days_and_replaces_nothing() {
+    let body = json!([life_with_history(json!([
+        { "date": "2019-12-31", "balanceEur": 800 },
+        { "date": "2020-12-31", "balanceEur": 900, "investedEur": 700 },
+        { "date": "2999-12-31", "balanceEur": 5 },
+    ]))]);
+    let (app, client, _, after, sidecar) = synced(body).await;
+    assert_eq!(after["syncStatus"], "SUCCESS");
+    let expected = vec![
+        ("2019-12-31".to_owned(), d("800"), d("800")),
+        ("2020-12-31".to_owned(), d("900"), d("700")),
+    ];
+    assert_eq!(past_points(&app).await, expected);
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM balance_snapshot WHERE date > '2900-01-01'"
+        )
+        .await,
+        0
+    );
+
+    // A later read saying otherwise leaves the stored days as they are.
+    sidecar.reset().await;
+    answer(
+        &sidecar,
+        "/accounts",
+        json!([life_with_history(json!([
+            { "date": "2020-12-31", "balanceEur": 1 },
+        ]))]),
+    )
+    .await;
+    assert_eq!(client.post("/api/bourso/sync").send().await.status, 202);
+    settle(&app).await;
+    assert_eq!(past_points(&app).await, expected);
+}
+
+#[tokio::test]
+async fn a_life_insurance_payment_is_stored_as_a_budget_neutral_deposit() {
+    let mut contract = life(
+        vec![position(Some("IE00BYX2JD69"), "1rASUSW", "10", "1000.00")],
+        "1000.00",
+        "0",
+        Some(1),
+    );
+    contract["transactions"] = json!([{
+        "externalId": "av_00000000000000000000000000000000",
+        "date": "2019-03-15",
+        "amount": 1000,
+        "description": "Versement assurance vie",
+        "kind": "VERSEMENT",
+        "txType": "DEPOSIT",
+    }]);
+    let (app, _, _, after, _sidecar) = synced(json!([contract])).await;
+    assert_eq!(after["syncStatus"], "SUCCESS");
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM transaction WHERE tx_type = 'DEPOSIT' AND budget_neutral"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn an_unusable_statement_history_refuses_the_snapshot() {
+    let day = json!({ "date": "2020-12-31", "balanceEur": 900 });
+    let mut not_a_contract = pea(Vec::new(), "0", "0");
+    not_a_contract["balanceHistory"] = json!([day]);
+    for account in [
+        not_a_contract,
+        life_with_history(json!([day, day])),
+        life_with_history(json!([{ "date": "2020-12-31", "balanceEur": -1 }])),
+        life_with_history(json!([{ "date": "2020-12-31" }])),
+    ] {
+        let (app, _, _, after, _sidecar) = synced(json!([account])).await;
+        assert_eq!(after["lastSyncError"], "INVALID_DATA");
+        assert_eq!(count(&app, "SELECT count(*) FROM account").await, 0);
+    }
+}
+
 #[tokio::test]
 async fn a_life_contract_reconciles_within_a_cent_per_line() {
     let supports = vec![
@@ -1621,5 +1725,103 @@ async fn a_pea_notice_ledger_replays_its_past_days_from_recorded_prices() {
             "2026-01-14".to_owned(),
         ],
         "the notice ledger is replayed into the account's balance curve"
+    );
+}
+
+/// Syncs again with the sidecar answering `body`, and returns what it was asked.
+async fn resynced(app: &TestApp, client: &Client, sidecar: &MockServer, body: Value) -> Value {
+    sidecar.reset().await;
+    answer(sidecar, "/accounts", body).await;
+    assert_eq!(client.post("/api/bourso/sync").send().await.status, 202);
+    settle(app).await;
+    let calls = sidecar.received_requests().await.expect("requests");
+    calls
+        .iter()
+        .find(|call| call.url.path() == "/accounts")
+        .expect("an accounts call")
+        .body_json()
+        .expect("a JSON body")
+}
+
+fn savings(external_id: &str, days: &[&str]) -> Value {
+    let transactions: Vec<Value> = days
+        .iter()
+        .map(|day| {
+            json!({
+                "externalId": format!("m-{external_id}-{day}"), "date": day,
+                "description": "VIR", "amount": n("10"), "currency": "EUR"
+            })
+        })
+        .collect();
+    json!({
+        "externalId": external_id, "name": "Livret", "type": "LIVRET_A", "balanceEur": n("100"),
+        "positions": [], "snapshotComplete": true, "transactions": transactions
+    })
+}
+
+#[tokio::test]
+async fn a_later_sync_asks_only_for_what_is_not_stored_yet() {
+    let notices = vec![securities_transaction(json!({}))];
+    let mut old_book = savings("old-book", &["2024-01-10", "2026-01-10"]);
+    old_book["iban"] = json!(IBAN);
+    let body = json!([
+        pea_with_notices(notices, None),
+        old_book,
+        // Its stored movements reach back too little to prove a five-year import.
+        savings("new-book", &["2025-12-01"]),
+        life_with_history(json!([{ "date": "2020-12-31", "balanceEur": 900 }])),
+    ]);
+    let (app, client, _, after, sidecar) = synced(body.clone()).await;
+    assert_eq!(after["syncStatus"], "SUCCESS");
+    let first = sidecar.received_requests().await.expect("requests");
+    let first: Value = first[0].body_json().expect("a JSON body");
+    assert_eq!(first.get("known"), None, "nothing is stored yet");
+
+    let asked = resynced(&app, &client, &sidecar, body).await;
+    assert_eq!(
+        asked["known"],
+        json!({
+            "bourso_pea-1": { "transactionsSince": "2025-12-27" },
+            "bourso_old-book": { "transactionsSince": "2025-12-27", "hasIban": true },
+            "bourso_new-book": {},
+            "bourso_av-1": { "hasBalanceHistory": true },
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_partial_notice_read_removes_nothing_before_the_day_it_was_asked_from() {
+    let notice =
+        |id: &str, date: &str| securities_transaction(json!({ "externalId": id, "date": date }));
+    let (app, client, _, _, sidecar) = synced(json!([pea_with_notices(
+        vec![notice("nb_a", "2025-03-01"), notice("nb_b", "2025-12-20"),],
+        None
+    )]))
+    .await;
+    // Asked from 2025-12-06: a notice published late may still carry an older trade day.
+    let asked = resynced(
+        &app,
+        &client,
+        &sidecar,
+        json!([pea_with_notices(
+            vec![
+                notice("nb_late", "2025-01-15"),
+                notice("nb_b", "2025-12-20")
+            ],
+            None
+        )]),
+    )
+    .await;
+    assert_eq!(
+        asked["known"]["bourso_pea-1"]["transactionsSince"],
+        "2025-12-06"
+    );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM transaction WHERE external_id = 'nb_a'"
+        )
+        .await,
+        1
     );
 }

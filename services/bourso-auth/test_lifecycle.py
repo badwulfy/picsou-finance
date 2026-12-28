@@ -99,7 +99,7 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(response.json()["detail"], "INVALID_DATA")
 
     def test_accounts_answers_the_accounts_and_the_skipped_ones(self):
-        async def collect(client, *, skipped):
+        async def collect(client, *, skipped, known):
             skipped.append(SkippedAccount(kind="THIRD_PARTY", reason="OUT_OF_SCOPE"))
             return []
 

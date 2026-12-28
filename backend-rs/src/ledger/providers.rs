@@ -34,7 +34,7 @@ pub const PREMIERE_BRIQUE: &str = "La Première Brique";
 /// that proves it. Trade Republic (`tr_`) is deliberately absent: trade-republic.md:159 calls
 /// its ledger "deliberately partial (TRANSFER_IN/OUT excluded)".
 pub const COMPLETE_LEDGER_PREFIXES: &[&str] = &[
-    // bourso-bank.md:34,59-60 — 90 days per account from its own /mouvements page; aggregated third-party accounts are excluded entirely
+    // bourso-bank.md "Cash transaction history" — each account's own /mouvements page, read from what is stored onwards; aggregated third-party accounts are excluded entirely
     "bourso_",
 ];
 

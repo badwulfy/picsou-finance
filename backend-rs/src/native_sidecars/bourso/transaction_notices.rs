@@ -123,6 +123,19 @@ fn parse_list_date(raw: &str) -> Result<NaiveDate, NoticeError> {
         .ok_or_else(|| NoticeError::new(FORMAT_CHANGED, "Notice row carried an invalid date"))
 }
 
+/// A table-less page is an empty window only if it is the documents search itself; an error or
+/// maintenance page must not read as "no document".
+fn require_search_form(html: &str, form: &str) -> Result<(), NoticeError> {
+    if html.contains(form) {
+        Ok(())
+    } else {
+        Err(NoticeError::new(
+            FORMAT_CHANGED,
+            "Documents page was not the documents search",
+        ))
+    }
+}
+
 /// Parse one documents page (or a continuation fragment).
 pub fn parse_notice_list(html: &str) -> Result<(Vec<NoticeRow>, Option<String>), NoticeError> {
     if !TABLE_RE.is_match(html) {
@@ -134,6 +147,7 @@ pub fn parse_notice_list(html: &str) -> Result<(Vec<NoticeRow>, Option<String>),
                 "Notice list date window was refused",
             ));
         }
+        require_search_form(html, "FiltersTradingAccountDocumentsType")?;
         return Ok((Vec::new(), None));
     }
     if ROW_RE.find_iter(html).count() != ANY_ROW_RE.find_iter(html).count() {
@@ -169,6 +183,12 @@ pub fn parse_notice_list(html: &str) -> Result<(Vec<NoticeRow>, Option<String>),
     Ok((rows, next_url))
 }
 
+/// The oldest day payments are looked for: a floor chosen by hand, tied to no contract.
+pub const LIFE_HISTORY_START: NaiveDate = match NaiveDate::from_ymd_opt(2010, 1, 1) {
+    Some(day) => day,
+    None => unreachable!(),
+};
+
 pub fn history_windows(today: NaiveDate) -> Vec<(NaiveDate, NaiveDate)> {
     history_windows_since(today, None)
 }
@@ -180,6 +200,21 @@ pub fn history_windows_since(
     let Some(floor) = today.checked_sub_months(Months::new(HISTORY_YEARS * 12)) else {
         return Vec::new();
     };
+    history_windows_from(today, since, floor)
+}
+
+pub fn life_history_windows_since(
+    today: NaiveDate,
+    since: Option<NaiveDate>,
+) -> Vec<(NaiveDate, NaiveDate)> {
+    history_windows_from(today, since, LIFE_HISTORY_START)
+}
+
+fn history_windows_from(
+    today: NaiveDate,
+    since: Option<NaiveDate>,
+    floor: NaiveDate,
+) -> Vec<(NaiveDate, NaiveDate)> {
     let start = since.map_or(floor, |since| since.max(floor));
     if start > today {
         return Vec::new();
@@ -403,22 +438,14 @@ struct Cmap {
 fn parse_cmap(data: &[u8]) -> Cmap {
     let text = String::from_utf8_lossy(data);
     let mut map = HashMap::new();
-    let mut code_bytes = 2usize;
-    static SPACE_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?s)begincodespacerange(.*?)endcodespacerange").unwrap());
-    static SPACE_ENTRY_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"<([0-9A-Fa-f]+)>").unwrap());
-    if let Some(block) = SPACE_RE.captures(&text)
-        && let Some(first) = SPACE_ENTRY_RE.captures(&block[1])
-    {
-        code_bytes = (first[1].len() / 2).clamp(1, 4);
-    }
+    let mut code_digits = 0usize;
     static BFCHAR_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?s)beginbfchar(.*?)endbfchar").unwrap());
     static PAIR_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>").unwrap());
     for block in BFCHAR_RE.captures_iter(&text) {
         for pair in PAIR_RE.captures_iter(&block[1]) {
+            code_digits = code_digits.max(pair[1].len());
             if let Ok(source) = u32::from_str_radix(&pair[1], 16) {
                 map.insert(source, utf16_value(&pair[2]));
             }
@@ -434,6 +461,7 @@ fn parse_cmap(data: &[u8]) -> Cmap {
         LazyLock::new(|| Regex::new(r"<([0-9A-Fa-f]+)>").unwrap());
     for block in BFRANGE_RE.captures_iter(&text) {
         for range in RANGE_RE.captures_iter(&block[1]) {
+            code_digits = code_digits.max(range[1].len());
             let (Ok(start), Ok(end)) = (
                 u32::from_str_radix(&range[1], 16),
                 u32::from_str_radix(&range[2], 16),
@@ -461,6 +489,7 @@ fn parse_cmap(data: &[u8]) -> Cmap {
             }
         }
     }
+    let code_bytes = code_digits.max(1).div_ceil(2).clamp(1, 4);
     Cmap { code_bytes, map }
 }
 
@@ -972,65 +1001,6 @@ fn parse_notice_date(raw: &str) -> Result<NaiveDate, NoticeError> {
         .ok_or_else(|| NoticeError::new(FORMAT_CHANGED, "Notice carried an invalid execution date"))
 }
 
-const DIAGNOSTIC_KEYWORDS: [&str; 31] = [
-    "ACHAT",
-    "VENTE",
-    "VERSEMENT",
-    "RETRAIT",
-    "SOUSCRIPTION",
-    "RACHAT",
-    "ARBITRAGE",
-    "DIVIDENDE",
-    "COUPON",
-    "INTERET",
-    "FRAIS",
-    "TAXE",
-    "OPERATION",
-    "AVIS",
-    "BOURSE",
-    "PEA",
-    "TITRES",
-    "ESPECES",
-    "COMPTANT",
-    "REMBOURSEMENT",
-    "TRANSFERT",
-    "MOUVEMENT",
-    "CREDIT",
-    "DEBIT",
-    "ORDRE",
-    "EXECUTION",
-    "NEGOCIATION",
-    "ECHANGE",
-    "ATTRIBUTION",
-    "LIQUIDATION",
-    "COURS",
-];
-
-/// Safe labels for a rejected notice: financial keywords, no numbers.
-pub fn notice_keyword_lines(raw_lines: &[String], limit: usize) -> Vec<String> {
-    let mut matches = Vec::new();
-    for raw in raw_lines {
-        let cleaned = token_text(raw);
-        if cleaned.is_empty()
-            || cleaned.chars().count() > 80
-            || cleaned.chars().any(|ch| ch.is_ascii_digit())
-        {
-            continue;
-        }
-        let upper = cleaned.to_uppercase();
-        if DIAGNOSTIC_KEYWORDS
-            .iter()
-            .any(|keyword| upper.contains(keyword))
-        {
-            matches.push(cleaned.chars().take(80).collect());
-            if matches.len() >= limit {
-                break;
-            }
-        }
-    }
-    matches
-}
-
 pub fn parse_notice_lines(raw_lines: &[String]) -> Result<NoticeOperation, NoticeError> {
     let lines: Vec<String> = raw_lines.iter().map(|line| token_text(line)).collect();
     fn compant_action(line: &str) -> Option<&'static str> {
@@ -1250,8 +1220,244 @@ pub fn fingerprint_notices(mut notices: Vec<NoticeOperation>) -> Vec<NoticeOpera
     notices
 }
 
+// ─── Life-insurance amendment documents ─────────────────────────────────────
+
+pub const LIFE_DOCUMENTS_PATH: &str = "/documents/assurance-vie/";
+pub const LIFE_DOCUMENT_TYPES: [&str; 2] = ["amendments_life_insurance", "payments_life_insurance"];
+const LIFE_LINK_PATH: &str = "/services/api/files/lifeinsurance-document-amendment.phtml";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LifeOperation {
+    pub external_id: Option<String>,
+    pub date: NaiveDate,
+    pub description: String,
+    pub amount: Decimal,
+    pub kind: String,
+}
+
+fn is_life_link_shape(url: &url::Url) -> bool {
+    if url.username() != ""
+        || url.password().is_some()
+        || url.path() != LIFE_LINK_PATH
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    url.query_pairs()
+        .any(|(key, value)| key == "operationId" && !value.is_empty())
+}
+
+fn is_bourso_file_url(url: &url::Url, base_url: &str) -> bool {
+    let same_origin = url::Url::parse(base_url).ok().is_some_and(|base| {
+        url.scheme() == base.scheme()
+            && url.host_str() == base.host_str()
+            && url.port_or_known_default() == base.port_or_known_default()
+    });
+    let allowlisted = url.scheme() == "https"
+        && url.port().is_none_or(|port| port == 443)
+        && matches!(
+            url.host_str(),
+            Some("clients.boursobank.com" | "api.boursobank.com")
+        );
+    same_origin || allowlisted
+}
+
+pub fn is_life_amendment_link_on(href: &str, base_url: &str) -> bool {
+    url::Url::parse(href)
+        .is_ok_and(|url| is_bourso_file_url(&url, base_url) && is_life_link_shape(&url))
+}
+
+pub fn parse_life_document_list(
+    html: &str,
+) -> Result<(Vec<NoticeRow>, Option<String>), NoticeError> {
+    static LIFE_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?is)href="([^"]*lifeinsurance-document(?:-amendment\.phtml|\.phtml\?docType=status_life_insurance)[^"]*)""#,
+        )
+        .unwrap()
+    });
+    static TITLE_ATTR_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?is)<a[^>]*title="([^"]+)""#).unwrap());
+    if !TABLE_RE.is_match(html) {
+        if html.contains("intervalle de recherche est trop") {
+            return Err(NoticeError::new(
+                FORMAT_CHANGED,
+                "Life-insurance date window was refused",
+            ));
+        }
+        require_search_form(html, "FiltersLifeInsuranceType")?;
+        return Ok((Vec::new(), None));
+    }
+    if ROW_RE.find_iter(html).count() != ANY_ROW_RE.find_iter(html).count() {
+        return Err(NoticeError::new(
+            FORMAT_CHANGED,
+            "Life-insurance list carried an unreadable row",
+        ));
+    }
+    let mut rows = Vec::new();
+    for row in ROW_RE.captures_iter(html) {
+        let block = &row[1];
+        let Some(link) = LIFE_LINK_RE.captures(block) else {
+            continue;
+        };
+        let date_cell = DATE_CELL_RE.captures(block).ok_or_else(|| {
+            NoticeError::new(FORMAT_CHANGED, "Life-insurance row omitted its date")
+        })?;
+        let mut title = TITLE_ATTR_RE
+            .captures(block)
+            .map(|cap| plain_text(&cap[1]))
+            .unwrap_or_default();
+        if title.ends_with("(nouvelle fenêtre)") {
+            title.truncate(title.len() - "(nouvelle fenêtre)".len());
+            title = title.trim().to_owned();
+        }
+        rows.push(NoticeRow {
+            date: parse_list_date(&date_cell[1])?,
+            title: title.chars().take(255).collect(),
+            href: html_unescape(&link[1]),
+        });
+    }
+    let next_url = NEXT_URL_RE.captures(html).and_then(|cap| {
+        let value = html_unescape(&cap[1]).trim().to_owned();
+        (!value.is_empty()).then_some(value)
+    });
+    Ok((rows, next_url))
+}
+
+pub(super) fn life_french_month(raw: &str) -> Option<u32> {
+    Some(match raw.to_lowercase().as_str() {
+        "janvier" => 1,
+        "février" | "fevrier" => 2,
+        "mars" => 3,
+        "avril" => 4,
+        "mai" => 5,
+        "juin" => 6,
+        "juillet" => 7,
+        "août" | "aout" => 8,
+        "septembre" => 9,
+        "octobre" => 10,
+        "novembre" => 11,
+        "décembre" | "decembre" => 12,
+        _ => return None,
+    })
+}
+
+fn parse_life_date(text: &str) -> Result<NaiveDate, NoticeError> {
+    for prefix in ["Date d'effet", "en date du", r"\ble"] {
+        let escaped = regex::escape(prefix);
+        let word = Regex::new(&format!(
+            r"(?i){escaped}\s*:?\s*(\d{{1,2}})\s+([A-Za-zéû]+)\s+(\d{{4}})"
+        ))
+        .expect("life date regex");
+        if let Some(cap) = word.captures(text)
+            && let (Ok(day), Some(month), Ok(year)) = (
+                cap[1].parse::<u32>(),
+                life_french_month(&cap[2]),
+                cap[3].parse::<i32>(),
+            )
+            && let Some(date) = NaiveDate::from_ymd_opt(year, month, day)
+        {
+            return Ok(date);
+        }
+        let numeric = Regex::new(&format!(
+            r"(?i){escaped}\s*:?\s*(\d{{2}})/(\d{{2}})/(\d{{4}})"
+        ))
+        .expect("life numeric date regex");
+        if let Some(cap) = numeric.captures(text)
+            && let (Ok(day), Ok(month), Ok(year)) = (
+                cap[1].parse::<u32>(),
+                cap[2].parse::<u32>(),
+                cap[3].parse::<i32>(),
+            )
+            && let Some(date) = NaiveDate::from_ymd_opt(year, month, day)
+        {
+            return Ok(date);
+        }
+    }
+    Err(NoticeError::new(
+        FORMAT_CHANGED,
+        "Life-insurance document carried no operation date",
+    ))
+}
+
+pub fn parse_life_document_lines(
+    raw_lines: &[String],
+) -> Result<Option<LifeOperation>, NoticeError> {
+    let raw: String = raw_lines.concat();
+    let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let upper = text.to_uppercase();
+    if !upper.contains("VERSEMENT") {
+        // Arbitrages, dividend distributions and other non-payment amendments
+        // do not move external money; they are not part of the ledger import.
+        return Ok(None);
+    }
+    let date = parse_life_date(&text)?;
+    // The net invested amount wins over the gross one, as in the Python sidecar.
+    static AMOUNT_RES: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+        ["net investi", "brut versé"].map(|label| {
+            Regex::new(&format!(
+                r"(?i)Montant {label}\s*:\s*([\d\s\u{{00a0}}\u{{202f}}.,]+)\s*Euros"
+            ))
+            .expect("life amount regex")
+        })
+    });
+    let Some(amount_match) = AMOUNT_RES.iter().find_map(|re| re.captures(&text)) else {
+        // Profile reallocations and other non-payment amendments can mention
+        // "versement" in their generic text without carrying a paid amount.
+        return Ok(None);
+    };
+    let amount = parse_amount(&amount_match[1]).ok_or_else(|| {
+        NoticeError::new(
+            INVALID_DATA,
+            "Life-insurance document carried an invalid amount",
+        )
+    })?;
+    if amount <= Decimal::ZERO {
+        return Err(NoticeError::new(
+            INVALID_DATA,
+            "Life-insurance document carried an invalid amount",
+        ));
+    }
+    Ok(Some(LifeOperation {
+        external_id: None,
+        date,
+        description: "Versement assurance vie".to_owned(),
+        amount,
+        kind: "VERSEMENT".to_owned(),
+    }))
+}
+
+pub fn parse_life_document(raw: &[u8]) -> Result<Option<LifeOperation>, NoticeError> {
+    parse_life_document_lines(&extract_pdf_lines(raw)?)
+}
+
+pub fn fingerprint_life_operations(mut operations: Vec<LifeOperation>) -> Vec<LifeOperation> {
+    let material = |operation: &LifeOperation| {
+        [
+            operation.date.to_string(),
+            operation.amount.to_string(),
+            operation.kind.clone(),
+            operation.description.clone(),
+        ]
+        .join("|")
+    };
+    operations.sort_by_key(|operation| (material(operation), operation.date));
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for operation in &mut operations {
+        let key = material(operation);
+        let occurrence = seen.entry(key.clone()).or_insert(0);
+        let mut hasher = Sha256::new();
+        hasher.update(format!("{key}|{occurrence}").as_bytes());
+        let digest = hasher.finalize();
+        operation.external_id = Some(format!("av_{}", hex::encode(&digest[..16])));
+        *occurrence += 1;
+    }
+    operations
+}
+
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]

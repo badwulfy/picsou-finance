@@ -32,9 +32,9 @@ why.
 | Imported | Not imported |
 |---|---|
 | Current accounts → `CHECKING`, with 90 days of transactions | Loans (`data-summary-loan`), insurance, `Bourso Protect` (`data-summary-insurance` / `data-summary-assurance`), accounts held for a minor (`data-summary-child`, "Comptes de mes enfants") |
-| Livrets → `LIVRET_A`, `LDDS`, `LEP`, `LIVRET_JEUNE`, `PEL`, `CEL`, else `SAVINGS`, with 90 days of transactions | Accounts BoursoBank aggregates from **other banks** |
+| Livrets → `LIVRET_A`, `LDDS`, `LEP`, `LIVRET_JEUNE`, `PEL`, `CEL`, else `SAVINGS`, with five years of transactions | Accounts BoursoBank aggregates from **other banks** |
 | PEA, PEA-PME → `PEA`; compte-titres → `COMPTE_TITRES`, with positions and the transaction history reconstructed from the `avis d'opérés` / `avis d'opération PEA` notices (executed purchases and sales) | Orders, statements, dividends or corporate actions outside an operation notice |
-| Assurance-vie → `ASSURANCE_VIE`, unit-linked supports as positions, euro fund as cash | |
+| Assurance-vie → `ASSURANCE_VIE`, unit-linked supports as positions, euro fund as cash; payments from the amendment PDFs, past values from the annual situation statements | Arbitrages (internal reallocations) |
 | PER → `PER`, supports as positions (merged across compartments), pending payments as cash; an unreadable PER is skipped, not fatal | |
 
 **PEA-PME folds into `PEA`**: Picsou has no separate envelope for it, and the
@@ -59,8 +59,8 @@ accounts is indistinguishable from one that is broken.
 `/mouvements` page for the last 90 days; **livrets and other savings accounts**
 use the same page over the **last five years**, so their ledger and reconstructed
 curve cover the full available savings history. The account's IBAN comes from
-the RIB page at `/compte/<id>/rib`. Assurance-vie contracts stay holdings-only:
-BoursoBank exposes no operation-history endpoint for them.
+the RIB page at `/compte/<id>/rib`. Assurance-vie contracts have no such page:
+their payments and past values come from their documents (below).
 Every synced current-account and livret card (the banking and savings sections)
 gets both; loan, insurance, children's and third-party cards are skipped earlier,
 by `parse_dashboard`, and get neither request. Within what is synced the gate is
@@ -69,7 +69,7 @@ silently lose its history. Until #167 only `CHECKING` and `LEP` were read, and a
 Livret A, LDDS or Livret Bourso+ synced its balance with no operations. The
 sidecar preserves the card's exact URL and follows continuation tokens, capped
 at 20 pages. Booked rows carry their provider ID, date, signed amount and label;
-securities accounts take their history from the transaction notices described below, and assurance-vie contracts remain holdings-only. The HTML selectors
+securities accounts take their history from the transaction notices described below. The HTML selectors
 follow the public Woob Boursorama connector, which reads livrets through
 the same history page as current accounts. The RIB page answers on the untyped
 `/compte/<id>/rib` only: the card's typed form, `/compte/cav/<id>/rib` or
@@ -96,10 +96,10 @@ Missing optional IBAN metadata must not be treated as
 proof that a legacy aggregator account can be merged by its name.
 
 Balances and holdings are read first; the `/rib` and `/mouvements` reads of every
-account then only use what is left of a 60 s budget
+account then only use what is left of a 150 s budget
 (`ACCOUNTS_HISTORY_DEADLINE_SECONDS`) counted from the start of the accounts
 read, however long the balances took. That leaves 30 s of margin under the
-backend's 90 s `/accounts` timeout, which would drop every balance. An account the
+backend's 180 s `/accounts` timeout, which would drop every balance. An account the
 budget does not reach, or cuts off mid-read, reports `TRANSACTIONS_UNAVAILABLE`,
 keeps its balance, and triggers no further request.
 
@@ -492,7 +492,7 @@ origin only and never requests the logout page: a redirect there, from any page,
   break are unit-testable
 - `services/bourso-auth/fixtures.py` — the real SVGs and a real captured dashboard
 - `backend-rs/src/ledger/sidecar.rs`, `backend-rs/src/ledger/sidecar.rs`
-- `backend-rs/src/connectors/bourso/sync.rs` — 45 s auth / 150 s validation / 90 s accounts
+- `backend-rs/src/connectors/bourso/sync.rs` — 45 s auth / 150 s validation / 180 s accounts
 - `backend-rs/src/connectors/bourso/sync.rs` — job state machine, validation, atomic persistence
 - `backend-rs/src/connectors/bourso/mod.rs` — `/api/bourso/*`
 - `backend-rs/src/connectors/sidecar/session.rs`, `backend-rs/src/connectors/sidecar/session.rs` (shared, see the [ADR](../decisions/2026-11-02-one-sidecar-session-table.md))
@@ -592,11 +592,12 @@ Each document is a PDF notice for one executed order; the documents page at
   search wider than two years), follows `/feature-redirect` pagination only on
   the expected origin, and refuses a repeated continuation key or a cap overrun
   with `TRANSACTIONS_INCOMPLETE`. A history over 500 notices is also incomplete.
-- The first sync scans the five-year history in 700-day windows. After that,
-  the sidecar keeps the parsed notices per account and `date|title` row and
-  only re-reads the window starting seven days before the latest cached notice,
-  so an unchanged history costs one list request and no PDF download. A new or
-  changed row is downloaded and parsed, and the cache is bounded to 64 accounts.
+- The first sync scans the five-year history in 700-day windows. The sidecar
+  keeps each parsed document per account and `date|title` row as soon as it is
+  read, so a read cut short resumes, and the cache is bounded to 64 accounts.
+  Later syncs are narrowed by `known` (see *Reading only what is new*).
+- A page without the documents table counts as an empty window only if it holds
+  the documents search form; any other page is refused.
 - Each PDF is parsed in the sidecar without a PDF library: the ToUnicode CMap of
   the text font maps the CID bytes to text, and the notice must carry the
   expected execution table and amount footer. Only `ACHAT COMPTANT` and
@@ -605,7 +606,7 @@ Each document is a PDF notice for one executed order; the documents page at
   and fees, and the ISIN shape. An unknown operation, a changed layout or a
   failed download leaves the account's securities history empty with
   `TRANSACTIONS_UNAVAILABLE` (or `TRANSACTIONS_INCOMPLETE` at a cap); balances
-  and holdings still sync.
+  and holdings still sync, also when BoursoBank answers 429 or 5xx on documents.
 - A notice becomes one signed transaction: `BUY` has a negative net amount and
   `SELL` a positive one, with `quantity`, `unitPrice`, `fees` (commission + fees),
   `isin`, instrument label and the raw operation label. Its stable identifier is
@@ -632,7 +633,7 @@ content, tokens or account identifiers.
 
 ## Verification boundaries
 
-`services/bourso-auth` — 183 tests run inside the built image in CI, including the
+`services/bourso-auth` — its tests run inside the built image in CI, including the
 9 movement-parser tests of `test_transactions.py`: pad decoding
 against the real SVGs (and its refusal on an unknown one), password encoding, the
 dashboard parsed from a real captured page including the third-party filter and
@@ -762,6 +763,51 @@ The digest depends on the label alone, never on the
 position in the list, so the ticker is the same at every sync (the backend keys holdings by ticker)
 and two labels sharing only a prefix stay apart. Two identical labels are still refused by
 `guard_symbol_collisions`.
+
+### Past values from the situation statements
+
+The positions page only gives today's value, so a contract would appear in the net worth on its
+first sync. The `status_life_insurance` documents give one value a year (`Situation au 31 décembre`).
+
+- **Walk.** 700-day windows back to 2010, newest first. Past the four newest, the walk stops at
+  the first one without a statement. A complete walk is kept 30 days by the sidecar, so a
+  contract without statements is not walked again at every sync.
+  Calendar-year windows were tried and returned no statement.
+- **Day.** Taken from the title; the row's date is the publication day. The "today" statement
+  (`docType=EtatSituationActuel`) is ignored.
+- **PDF.** Unlike notices and amendments: ASCII85 over Flate, WinAnsi fonts without `ToUnicode`,
+  each fragment placed absolutely. `life_statements` rebuilds the rows from the positions.
+- **Figures.** `EPARGNE ATTEINTE DE VOTRE CONTRAT AU <date>` is the value. The invested amount is
+  the sum of the two `Cumul des primes versées … non remboursées` rows of the statement's own year;
+  the statement also prints the previous year's, which is ignored. Without them the invested
+  amount is the value.
+- **Writing.** The sidecar sends `balanceHistory: [{date, balanceEur, investedEur?}]`. The backend
+  only adds days that have no snapshot: a stored or typed point is never replaced. A wrongly read
+  point therefore stays until removed by hand.
+- **Failures.** Statements are optional: an unreadable one is left out and counted, a failed
+  download drops the whole walk, and neither the account nor its operations are affected.
+
+Between two statements the last value is carried forward, so a year's performance shows as a step.
+
+### Reading only what is new
+
+Repeated full reads are what a bank notices, and the sidecar's PDF cache is lost at every restart.
+The backend therefore sends `known` with `/accounts`, per external id, from what it stores:
+
+| Field | Meaning | The sidecar then |
+|---|---|---|
+| `transactionsSince` | latest stored row of this connector, less 14 days | downloads no older document, pages movements no further |
+| `hasIban` | the account has its IBAN | does not open the RIB page |
+| `hasBalanceHistory` | a contract holds a day before its first sync | does not look for statements |
+
+- A field left out means a full read. A savings book is only trusted once its stored movements
+  reach back 400 days: one synced before the five-year import holds a few months.
+- Documents are still listed over a window as wide as a full read's (700 days), because some narrow
+  windows returned nothing although they held a document. Only the downloads are filtered.
+- A partial notice read removes no stored row dated before the day it was asked from.
+- Statements are sent all or none: a failed download sends none, so the next sync reads them again.
+  An unreadable one is left out for good.
+- A parser fix does not reread documents older than the stored rows.
 
 ## PER (2026-11-20, #351)
 

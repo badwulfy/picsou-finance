@@ -18,6 +18,7 @@ use picsou::native_sidecars::bourso::accounts_parser::{
 use picsou::native_sidecars::bourso::cookies::SessionCookieJar;
 use picsou::native_sidecars::bourso::html::clean_text;
 use picsou::native_sidecars::bourso::transaction_notices::{
+    fingerprint_life_operations, parse_life_document_lines, parse_life_document_list,
     parse_notice_lines, parse_notice_list, parse_transaction_notice,
 };
 use picsou::native_sidecars::bourso::virtual_pad::{
@@ -2010,6 +2011,11 @@ async fn mount_standard_accounts(server: &MockServer, dashboard: &str, trading: 
         .respond_with(ResponseTemplate::new(200).set_body_string(EMPTY_DOCUMENTS_HTML))
         .mount(server)
         .await;
+    Mock::given(method("GET"))
+        .and(path("/documents/assurance-vie/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(EMPTY_DOCUMENTS_HTML))
+        .mount(server)
+        .await;
 }
 
 fn bourso_for_server(server: &MockServer) -> NativeBourso {
@@ -3600,7 +3606,11 @@ fn transaction_notice_parser_reads_a_synthetic_notice_and_refuses_other_shapes()
     );
     assert!(parse_transaction_notice(b"<html>not a pdf</html>").is_err());
 
-    let no_table = parse_notice_list("<html>no document</html>").unwrap();
+    assert!(parse_notice_list("<html>temporary error</html>").is_err());
+    let no_table = parse_notice_list(
+        r#"<form><input name="FiltersTradingAccountDocumentsType[fromDate]"></form>"#,
+    )
+    .unwrap();
     assert!(no_table.0.is_empty());
     assert!(no_table.1.is_none());
     assert!(
@@ -3724,4 +3734,253 @@ async fn unreadable_notice_history_warns_without_dropping_the_pea() {
     assert_eq!(pea["transactionWarning"], "TRANSACTIONS_UNAVAILABLE");
     assert_eq!(pea["positions"].as_array().unwrap().len(), 1);
     assert!(pea["transactions"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn life_insurance_amendment_parser_reads_a_payment_and_skips_an_arbitrage() {
+    let payment = vec![
+        "O B J E T : Versement complémentaire".to_owned(),
+        "Date d'effet: 15 mars 2019".to_owned(),
+        "Montant brut versé: 1 000,00 Euros".to_owned(),
+        "Montant net investi: 1 000,00 Euros".to_owned(),
+    ];
+    let operation = parse_life_document_lines(&payment)
+        .unwrap()
+        .expect("a payment notice");
+    assert_eq!(
+        operation.date,
+        NaiveDate::from_ymd_opt(2019, 3, 15).unwrap()
+    );
+    assert_eq!(operation.amount, d("1000.00"));
+    assert_eq!(operation.kind, "VERSEMENT");
+    assert!(
+        parse_life_document_lines(&[
+            "O B J E T : Arbitrage".to_owned(),
+            "Arbitrage d'un montant de 2 000,00 Euros".to_owned(),
+        ])
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        parse_life_document_lines(&["Relevé de situation".to_owned()])
+            .unwrap()
+            .is_none()
+    );
+    let html = r#"<table data-documents-list><tbody>
+        <tr class="table__line "><td><a title="Versement Libre (nouvelle fenêtre)" href="https://api.boursobank.com/services/api/files/lifeinsurance-document-amendment.phtml?operationId=1&amp;contractId=2">Versement Libre</a></td><td class="documents__date">20/03/2019</td></tr>
+    </tbody></table>"#;
+    let (rows, next) = parse_life_document_list(html).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].title, "Versement Libre");
+    assert!(next.is_none());
+}
+
+/// A statement laid out as BoursoBank's: ASCII85 over Flate, one placed fragment per cell.
+fn statement_pdf(rows: &[(i32, &str, &str)]) -> Vec<u8> {
+    use std::io::Write;
+
+    let mut content = Vec::new();
+    for (y, label, amount) in rows {
+        for (x, text) in [(30, label), (400, amount)] {
+            content.extend_from_slice(format!("BT {x} {y} Td (").as_bytes());
+            content.extend(text.chars().map(|c| match c {
+                '€' => 0x80,
+                other => u8::try_from(other).expect("WinAnsi"),
+            }));
+            content.extend_from_slice(b") Tj ET\n");
+        }
+    }
+    let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    zlib.write_all(&content).unwrap();
+    let packed = zlib.finish().unwrap();
+    let mut encoded = String::new();
+    for chunk in packed.chunks(4) {
+        let mut word = [0u8; 4];
+        word[..chunk.len()].copy_from_slice(chunk);
+        let mut value = u32::from_be_bytes(word);
+        let mut digits = [0u8; 5];
+        for digit in digits.iter_mut().rev() {
+            *digit = b'!' + (value % 85) as u8;
+            value /= 85;
+        }
+        encoded.extend(digits[..=chunk.len()].iter().map(|&b| char::from(b)));
+    }
+    format!(
+        "%PDF-1.3\n1 0 obj\n<< /Filter [ /ASCII85Decode /FlateDecode ] >>\nstream\n{encoded}~>\nendstream\nendobj\n"
+    )
+    .into_bytes()
+}
+
+fn yearly_statement(year: i32, value: &str) -> Vec<u8> {
+    let previous = year - 1;
+    let value_label = format!("EPARGNE ATTEINTE DE VOTRE CONTRAT AU 31/12/{year}");
+    let label = |start: &str, year: i32| {
+        format!("{start} 1 septembre 2000 et non remboursées au 31 décembre {year} :")
+    };
+    let until_before = label("Cumul des primes versées jusqu'au", previous);
+    let after_before = label("Cumul des primes versées à compter du", previous);
+    let until = label("Cumul des primes versées jusqu'au", year);
+    let after = label("Cumul des primes versées à compter du", year);
+    statement_pdf(&[
+        (700, &value_label, value),
+        // The year before's block comes first and must not be taken.
+        (600, &until_before, ""),
+        (590, "", "0,00 €"),
+        (580, &after_before, ""),
+        (570, "", "100,00 €"),
+        (400, &until, ""),
+        (390, "", "0,00 €"),
+        (380, &after, ""),
+        (370, "", "700,00 €"),
+    ])
+}
+
+fn statement_list(server: &str, year: i32) -> String {
+    format!(
+        r#"<table data-documents-list><tbody><tr class="table__line "><td><a title="Situation au 31 décembre {year} - 1 (nouvelle fenêtre)" href="{server}/services/api/files/lifeinsurance-document.phtml?docType=status_life_insurance&amp;mailId={year}">x</a></td><td class="documents__date">20/02/{}</td></tr></tbody></table>"#,
+        year + 1
+    )
+}
+
+#[tokio::test]
+async fn life_statements_are_walked_back_until_an_older_window_holds_none() {
+    let server = MockServer::start().await;
+    let state = valid_session_state("127.0.0.1");
+    // Four recent windows, all listed; then older ones until the first without a statement.
+    // The second sync, within a month, lists nothing again.
+    for (from, statement, times) in [
+        ("02/05/2025", None, 1),
+        ("02/06/2023", Some(2024), 1),
+        ("02/07/2021", None, 1),
+        ("02/08/2019", None, 1),
+        ("01/09/2017", Some(2023), 1),
+        ("02/10/2015", None, 1),
+        ("01/11/2013", None, 0),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/documents/assurance-vie/"))
+            .and(query_param(
+                "FiltersLifeInsuranceType[documentsTypes][]",
+                "status_life_insurance",
+            ))
+            .and(query_param("FiltersLifeInsuranceType[fromDate]", from))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(statement.map_or_else(
+                    || EMPTY_DOCUMENTS_HTML.to_owned(),
+                    |year| statement_list(&server.uri(), year),
+                )),
+            )
+            .expect(times)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/services/api/files/lifeinsurance-document.phtml"))
+        .and(query_param("mailId", "2024"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(yearly_statement(2024, "900,00 €")))
+        // Parsed once: the second sync reads it from the cache.
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/services/api/files/lifeinsurance-document.phtml"))
+        .and(query_param("mailId", "2023"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("%PDF-1.3 unreadable"))
+        .mount(&server)
+        .await;
+    mount_standard_accounts(
+        &server,
+        &dashboard_with_life_insurance(),
+        default_trading_summary(),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/compte/assurance-vie/{LIFE_INSURANCE_ID}/positions"
+        )))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(li_page(&default_li_rows(), "3 300,00 €")),
+        )
+        .mount(&server)
+        .await;
+
+    let mut cfg = BoursoConfig::with_base_url(server.uri());
+    cfg.today_override = Some(NaiveDate::from_ymd_opt(2026, 10, 15).unwrap());
+    let bourso = NativeBourso::with_config(cfg);
+    for _ in 0..2 {
+        let answer = bourso
+            .call(
+                Method::POST,
+                "/accounts",
+                Some(json!({ "sessionState": state })),
+            )
+            .await
+            .unwrap();
+        let contract = answer["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["type"] == json!("ASSURANCE_VIE"))
+            .expect("the contract");
+        let history = contract["balanceHistory"].as_array().unwrap();
+        assert_eq!(history.len(), 1, "the unreadable statement is left out");
+        assert_eq!(history[0]["date"], json!("2024-12-31"));
+        let amount = |key: &str| {
+            <Decimal as std::str::FromStr>::from_str(history[0][key].to_string().trim_matches('"'))
+        };
+        assert_eq!(amount("balanceEur").unwrap(), d("900"));
+        assert_eq!(amount("investedEur").unwrap(), d("700"));
+    }
+}
+
+/// The same payment gets the same identifier from both sidecars, so switching from one to the
+/// other imports nothing twice. `test_transaction_notices.py` pins the same value.
+#[test]
+fn a_life_payment_identifier_matches_the_python_sidecar() {
+    let operation = parse_life_document_lines(
+        &[
+            "Versement libre",
+            " Date d'effet: 15 mars 2019",
+            " Montant brut versé: 1 010,00 Euros",
+            " Montant net investi: 1 000,00 Euros",
+        ]
+        .map(str::to_owned),
+    )
+    .unwrap()
+    .expect("a payment");
+    assert_eq!(operation.amount, d("1000.00"));
+    assert_eq!(
+        fingerprint_life_operations(vec![operation])[0]
+            .external_id
+            .as_deref(),
+        Some("av_e39e4d4b122fcd22a2ce0e70812e04ed")
+    );
+}
+
+#[tokio::test]
+async fn an_outage_on_the_documents_keeps_the_balances() {
+    let server = MockServer::start().await;
+    mount_standard_accounts(&server, DASHBOARD_HTML, default_trading_summary()).await;
+    Mock::given(method("GET"))
+        .and(path("/documents/bourse/"))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let response = bourso_for_server(&server)
+        .call(
+            Method::POST,
+            "/accounts",
+            Some(json!({ "sessionState": valid_session_state("127.0.0.1") })),
+        )
+        .await
+        .unwrap();
+    let pea = response["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["type"] == json!("PEA"))
+        .expect("the PEA");
+    assert_eq!(pea["transactionWarning"], json!("TRANSACTIONS_UNAVAILABLE"));
+    assert!(!pea["balanceEur"].is_null());
 }

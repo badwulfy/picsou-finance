@@ -56,12 +56,26 @@ from accounts_parser import (
     parse_operations,
     parse_trading_summary,
 )
+from life_statements import (
+    LIFE_STATEMENT_TYPE,
+    is_life_statement_link,
+    life_statement_date,
+    life_statement_windows,
+    RECENT_WINDOWS,
+    parse_life_statement,
+)
 from transaction_notices import (
-    extract_pdf_lines,
+    HISTORY_WINDOW_DAYS,
+    LIFE_DOCUMENT_TYPES,
+    LIFE_DOCUMENTS_PATH,
+    fingerprint_life_operations,
     fingerprint_notices,
     history_windows,
+    life_history_windows,
+    is_life_amendment_link,
     is_notice_document_link,
-    notice_keyword_lines,
+    parse_life_document,
+    parse_life_document_list,
     parse_notice_list,
     parse_transaction_notice,
 )
@@ -112,17 +126,23 @@ MAX_NOTICES = 500
 NOTICE_DOWNLOAD_CONCURRENCY = 4
 # Parsed notices kept per account until its sidecar process restarts: a sync
 # whose documents list is unchanged downloads no PDF again.
-_NOTICE_CACHE: dict[str, dict[str, list[dict[str, Any]]]] = {}
+_NOTICE_CACHE: dict[str, dict[str, tuple[int, dict[int, Any]]]] = {}
+_LIFE_CACHE: dict[str, dict[str, tuple[int, dict[int, Any]]]] = {}
+# Parsed statements by account and situation day.
+_STATEMENT_CACHE: dict[str, dict[date, dict[str, Any]]] = {}
+# The last complete statement walk of an account: the day it ran and what it read.
+_STATEMENT_WALKS: dict[str, tuple[date, list[dict[str, Any]]]] = {}
+STATEMENT_WALK_DAYS = 30
 _MAX_NOTICE_CACHE_ACCOUNTS = 64
 DOCUMENTS_PATH = "/documents/bourse/"
 NOTICE_DOCUMENT_TYPES = ("FAM_PEA", "FAM_AO")
 # The optional history reads (IBAN and movements of every current account and
 # livret) may only use what is left of this budget, counted from the start of
-# the accounts read. It leaves 30 s of margin under the backend's 90 s /accounts
+# the accounts read. It leaves 30 s of margin under the backend's 180 s /accounts
 # timeout, which drops the whole answer. Balances and holdings are read first,
 # so they are never what gets cut: a slow history page must never cost a
 # balance already read.
-ACCOUNTS_HISTORY_DEADLINE_SECONDS = 60.0
+ACCOUNTS_HISTORY_DEADLINE_SECONDS = 150.0
 # Every pending second factor pins an httpx client and its cookie jar. Cheap
 # next to a browser, but the backend's per-IP throttle does not bound this
 # service in aggregate.
@@ -169,10 +189,21 @@ class CompleteRequest(BaseModel):
     code: None = None
 
 
+class KnownAccount(BaseModel):
+    """What the backend already stores of an account; only the rest is read."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    transactionsSince: date | None = None
+    hasIban: bool = False
+    hasBalanceHistory: bool = False
+
+
 class AccountsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     sessionState: str = Field(min_length=2, max_length=2_000_000)
+    known: dict[str, KnownAccount] = Field(default_factory=dict, max_length=200)
 
 
 class PositionPayload(BaseModel):
@@ -187,6 +218,16 @@ class PositionPayload(BaseModel):
     quoteCurrency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
     currentValueEur: Decimal
     pnlEur: Decimal | None = None
+
+
+class BalancePointPayload(BaseModel):
+    """What a contract was worth on a past day, as one of its statements printed it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    date: date
+    balanceEur: Decimal
+    investedEur: Decimal | None = None
 
 
 class AccountPayload(BaseModel):
@@ -205,6 +246,8 @@ class AccountPayload(BaseModel):
     iban: str | None = None
     transactions: list[dict[str, Any]] = Field(default_factory=list)
     transactionWarning: Literal["TRANSACTIONS_UNAVAILABLE", "TRANSACTIONS_INCOMPLETE"] | None = None
+    # Assurance vie only: past days read from the annual situation statements.
+    balanceHistory: list[BalancePointPayload] = Field(default_factory=list)
     # A type-level assertion that a partial read can never be serialised.
     snapshotComplete: Literal[True]
 
@@ -797,17 +840,27 @@ async def _fetch_iban(client: httpx.AsyncClient, account_href: str) -> str | Non
 
 
 async def _read_history(
-    client: httpx.AsyncClient, entry: dict[str, Any], href: str, *, today: date | None = None
+    client: httpx.AsyncClient,
+    entry: dict[str, Any],
+    href: str,
+    *,
+    today: date | None = None,
+    known: KnownAccount | None = None,
 ) -> None:
-    try:
-        entry["iban"] = await _fetch_iban(client, href)
-    except (httpx.HTTPError, ValueError):
-        # IBAN is optional matching metadata, not a balance dependency.
-        pass
-    if entry["iban"] is None:
-        # Fixed code only: the URL and the page carry the account id and the IBAN.
-        log.warning("BoursoBank IBAN: IBAN_UNAVAILABLE")
+    known = known or KnownAccount()
+    if not known.hasIban:
+        try:
+            entry["iban"] = await _fetch_iban(client, href)
+        except (httpx.HTTPError, ValueError):
+            # IBAN is optional matching metadata, not a balance dependency.
+            pass
+        if entry["iban"] is None:
+            # Fixed code only: the URL and the page carry the account id and the IBAN.
+            log.warning("BoursoBank IBAN: IBAN_UNAVAILABLE")
     days = SAVINGS_HISTORY_DAYS if entry["type"] in SAVINGS_TYPES else 90
+    if known.transactionsSince is not None:
+        asked = ((today or date.today()) - known.transactionsSince).days
+        days = min(days, max(asked, 0))
     try:
         entry["transactions"], truncated = await _fetch_operations(
             client, href, today=today, days=days
@@ -855,6 +908,33 @@ def _notice_continuation_key(next_url: str) -> str:
     return keys[0]
 
 
+def _account_cache(store: dict[str, Any], account_id: str) -> Any:
+    """An account's cache, the oldest account evicted when the store is full."""
+    if len(store) >= _MAX_NOTICE_CACHE_ACCOUNTS and account_id not in store:
+        store.pop(next(iter(store)), None)
+    return store.setdefault(account_id, {})
+
+
+def _cache_slots(
+    cache: dict[str, tuple[int, dict[int, Any]]], keys: list[str]
+) -> list[tuple[dict[int, Any], int]]:
+    """Where each listed document is cached: its `date|title` row and position. A
+    row whose document count changed starts over, since positions may have moved."""
+    counts: dict[str, int] = {}
+    for key in keys:
+        counts[key] = counts.get(key, 0) + 1
+    for key, count in counts.items():
+        if cache.get(key, (0, {}))[0] != count:
+            cache[key] = (count, {})
+    positions: dict[str, int] = {}
+    slots = []
+    for key in keys:
+        position = positions.get(key, 0)
+        positions[key] = position + 1
+        slots.append((cache[key][1], position))
+    return slots
+
+
 def _check_notice_response(response: httpx.Response) -> None:
     if _ends_session(response):
         raise HTTPException(status_code=401, detail="SESSION_EXPIRED")
@@ -862,9 +942,7 @@ def _check_notice_response(response: httpx.Response) -> None:
         raise upstream_unavailable(response.status_code, has_retry_after="retry-after" in response.headers)
 
 
-async def _fetch_notice_continuation(
-    client: httpx.AsyncClient, next_url: str
-) -> tuple[list[dict[str, str]], str | None]:
+async def _fetch_continuation_html(client: httpx.AsyncClient, next_url: str) -> str:
     _notice_continuation_key(next_url)
     ajax_headers = {"X-Requested-With": "XMLHttpRequest", "Accept": "text/html, */*; q=0.01"}
     response = await client.get(next_url, headers=ajax_headers, follow_redirects=False)
@@ -890,7 +968,13 @@ async def _fetch_notice_continuation(
         raise AccountsFormatError(
             FORMAT_CHANGED, f"Notice continuation answered HTTP {page.status_code}"
         )
-    return parse_notice_list(page.text)
+    return page.text
+
+
+async def _fetch_notice_continuation(
+    client: httpx.AsyncClient, next_url: str
+) -> tuple[list[dict[str, str]], str | None]:
+    return parse_notice_list(await _fetch_continuation_html(client, next_url))
 
 
 async def _fetch_notice_pdf(client: httpx.AsyncClient, href: str) -> bytes:
@@ -906,24 +990,18 @@ async def _fetch_notice_pdf(client: httpx.AsyncClient, href: str) -> bytes:
 
 
 async def _fetch_security_notices(
-    client: httpx.AsyncClient, account_id: str, *, today: date | None = None
+    client: httpx.AsyncClient, account_id: str, *, today: date | None = None, since: date | None = None
 ) -> list[dict[str, Any]]:
     today = today or date.today()
-    cached = _NOTICE_CACHE.get(account_id, {})
-    latest: date | None = None
-    for key in cached:
-        try:
-            seen = date.fromisoformat(key.split("|", 1)[0])
-        except ValueError:
-            continue
-        latest = seen if latest is None else max(latest, seen)
-    # After the first full scan, only the window from the latest known notice
-    # (with a week of overlap) is requested again; older rows stay in Picsou.
-    since = latest - timedelta(days=7) if latest is not None else None
+    # A window as wide as a full read's is asked, since BoursoBank returns nothing
+    # for some narrow ones; rows older than `since` are then not downloaded.
+    query_from = None
+    if since is not None:
+        query_from = min(since, today - timedelta(days=HISTORY_WINDOW_DAYS - 1))
     documents: list[dict[str, str]] = []
     seen_keys: set[str] = set()
     pages = 0
-    for from_date, to_date in history_windows(today, since):
+    for from_date, to_date in history_windows(today, query_from):
         pages += 1
         if pages > MAX_NOTICE_PAGES:
             raise AccountsFormatError(INCOMPLETE, "Notice pagination exceeded its cap")
@@ -949,77 +1027,44 @@ async def _fetch_security_notices(
             documents.extend(rows)
         if len(documents) > MAX_NOTICES:
             raise AccountsFormatError(INCOMPLETE, "Notice history held too many documents")
+    if since is not None:
+        documents = [row for row in documents if row["date"] >= since.isoformat()]
     if not documents:
         return []
 
-    def row_key(row: dict[str, str]) -> str:
-        return f"{row['date']}|{row['title']}"
-
-    counts: dict[str, int] = {}
-    for row in documents:
-        key = row_key(row)
-        counts[key] = counts.get(key, 0) + 1
-    reuse_keys = {
-        key for key, count in counts.items() if len(cached.get(key, [])) == count
-    }
-    parsed: list[dict[str, Any] | None] = [None] * len(documents)
-    occurrence: dict[str, int] = {}
-    downloads: list[tuple[int, dict[str, str]]] = []
-    for index, row in enumerate(documents):
-        key = row_key(row)
-        position = occurrence.get(key, 0)
-        occurrence[key] = position + 1
-        if key in reuse_keys:
-            parsed[index] = cached[key][position]
-        else:
-            downloads.append((index, row))
-
+    slots = _cache_slots(
+        _account_cache(_NOTICE_CACHE, account_id), [f"{row['date']}|{row['title']}" for row in documents]
+    )
+    downloads = [
+        (row, slot, position)
+        for row, (slot, position) in zip(documents, slots)
+        if position not in slot
+    ]
     semaphore = asyncio.Semaphore(NOTICE_DOWNLOAD_CONCURRENCY)
 
-    async def one(row: dict[str, str]) -> dict[str, Any]:
+    # Cached one by one: a read cut short by a failure or the deadline resumes.
+    async def one(row: dict[str, str], slot: dict[int, Any], position: int) -> None:
         async with semaphore:
             pdf = await _fetch_notice_pdf(client, row["href"])
             try:
-                return parse_transaction_notice(pdf)
-            except AccountsFormatError:
-                try:
-                    keywords = notice_keyword_lines(extract_pdf_lines(pdf))
-                    if keywords:
-                        log.warning(
-                            "BoursoBank securities notice keywords: %s",
-                            " | ".join(keywords),
-                        )
-                except Exception:
-                    pass
+                slot[position] = parse_transaction_notice(pdf)
+            except AccountsFormatError as exc:
+                log.warning("BoursoBank securities notice rejected (%s: %s)", exc.code, exc)
                 raise
 
     results = await asyncio.gather(
-        *(one(row) for _index, row in downloads), return_exceptions=True
+        *(one(*download) for download in downloads), return_exceptions=True
     )
-    for (index, _row), result in zip(downloads, results):
-        if isinstance(result, HTTPException):
-            raise result
-        if isinstance(result, AccountsFormatError):
-            raise result
+    for result in results:
+        if isinstance(result, (httpx.HTTPError, ValueError)):
+            raise AccountsFormatError(
+                FORMAT_CHANGED, "Notice document could not be read"
+            ) from result
         if isinstance(result, BaseException):
-            if isinstance(result, (httpx.HTTPError, ValueError)):
-                raise AccountsFormatError(
-                    FORMAT_CHANGED, "Notice document could not be read"
-                ) from result
             raise result
-        parsed[index] = result
 
+    parsed = [slot[position] for slot, position in slots]
     notices = [item for item in parsed if item is not None]
-    account_cache: dict[str, list[dict[str, Any]]] = {}
-    for index, row in enumerate(documents):
-        key = row_key(row)
-        if key in reuse_keys:
-            account_cache[key] = cached[key]
-        else:
-            account_cache.setdefault(key, []).append(parsed[index])
-    if len(_NOTICE_CACHE) >= _MAX_NOTICE_CACHE_ACCOUNTS and account_id not in _NOTICE_CACHE:
-        _NOTICE_CACHE.pop(next(iter(_NOTICE_CACHE)), None)
-    _NOTICE_CACHE[account_id] = account_cache
     downloaded_count = len(downloads)
     log.info(
         "BoursoBank securities history: %d notice(s) read (%d downloaded, %d cached, %d page(s))",
@@ -1031,13 +1076,250 @@ async def _fetch_security_notices(
     return fingerprint_notices(notices)
 
 
-async def _read_security_notices(
-    client: httpx.AsyncClient, entry: dict[str, Any], account_id: str, *, today: date | None = None
+def _life_documents_url(
+    account_id: str,
+    from_date: date,
+    to_date: date,
+    document_types: tuple[str, ...] = LIFE_DOCUMENT_TYPES,
+) -> str:
+    params = [
+        ("FiltersLifeInsuranceType[accountsKeys][]", account_id),
+        ("FiltersLifeInsuranceType[fromDate]", from_date.strftime("%d/%m/%Y")),
+        ("FiltersLifeInsuranceType[toDate]", to_date.strftime("%d/%m/%Y")),
+        *[
+            ("FiltersLifeInsuranceType[documentsTypes][]", document_type)
+            for document_type in document_types
+        ],
+    ]
+    return urlunsplit(("https", "clients.boursobank.com", LIFE_DOCUMENTS_PATH, urlencode(params), ""))
+
+
+async def _fetch_life_operation_pdf(client: httpx.AsyncClient, href: str) -> bytes:
+    if not is_life_amendment_link(href):
+        raise AccountsFormatError(FORMAT_CHANGED, "Life-insurance link left the expected origin")
+    response = await client.get(href, follow_redirects=False)
+    _check_notice_response(response)
+    if response.status_code != 200:
+        raise AccountsFormatError(
+            FORMAT_CHANGED, f"Life-insurance document answered HTTP {response.status_code}"
+        )
+    if len(response.content) > 10_000_000 or not response.content.startswith(b"%PDF-"):
+        raise AccountsFormatError(FORMAT_CHANGED, "Life-insurance document was not a PDF")
+    return response.content
+
+
+async def _fetch_life_operations(
+    client: httpx.AsyncClient, account_id: str, *, today: date | None = None, since: date | None = None
+) -> list[dict[str, Any]]:
+    today = today or date.today()
+    # A window as wide as a full read's is asked, since BoursoBank returns nothing
+    # for some narrow ones; rows older than `since` are then not downloaded.
+    query_from = None
+    if since is not None:
+        query_from = min(since, today - timedelta(days=HISTORY_WINDOW_DAYS - 1))
+    documents: list[dict[str, str]] = []
+    seen_keys: set[str] = set()
+    pages = 0
+    for from_date, to_date in life_history_windows(today, query_from):
+        pages += 1
+        if pages > MAX_NOTICE_PAGES:
+            raise AccountsFormatError(INCOMPLETE, "Life-insurance pagination exceeded its cap")
+        response = await client.get(
+            _life_documents_url(account_id, from_date, to_date), follow_redirects=False
+        )
+        _check_notice_response(response)
+        if response.status_code != 200:
+            raise AccountsFormatError(
+                FORMAT_CHANGED, f"Life-insurance list answered HTTP {response.status_code}"
+            )
+        rows, next_url = parse_life_document_list(response.text)
+        documents.extend(rows)
+        while next_url:
+            key = _notice_continuation_key(next_url)
+            if key in seen_keys:
+                raise AccountsFormatError(INCOMPLETE, "Life-insurance pagination repeated")
+            seen_keys.add(key)
+            pages += 1
+            if pages > MAX_NOTICE_PAGES:
+                raise AccountsFormatError(INCOMPLETE, "Life-insurance pagination exceeded its cap")
+            rows, next_url = parse_life_document_list(
+                await _fetch_continuation_html(client, next_url)
+            )
+            documents.extend(rows)
+        if len(documents) > MAX_NOTICES:
+            raise AccountsFormatError(INCOMPLETE, "Life-insurance history held too many documents")
+    if since is not None:
+        documents = [row for row in documents if row["date"] >= since.isoformat()]
+    if not documents:
+        return []
+
+    slots = _cache_slots(
+        _account_cache(_LIFE_CACHE, account_id), [f"{row['date']}|{row['title']}" for row in documents]
+    )
+    downloads = [
+        (row, slot, position)
+        for row, (slot, position) in zip(documents, slots)
+        if position not in slot
+    ]
+    semaphore = asyncio.Semaphore(NOTICE_DOWNLOAD_CONCURRENCY)
+
+    # Cached one by one: a read cut short by a failure or the deadline resumes.
+    async def one(row: dict[str, str], slot: dict[int, Any], position: int) -> None:
+        async with semaphore:
+            pdf = await _fetch_life_operation_pdf(client, row["href"])
+            try:
+                slot[position] = parse_life_document(pdf)
+            except AccountsFormatError as exc:
+                log.warning("BoursoBank life-insurance document rejected (%s: %s)", exc.code, exc)
+                raise
+
+    results = await asyncio.gather(
+        *(one(*download) for download in downloads), return_exceptions=True
+    )
+    for result in results:
+        if isinstance(result, (httpx.HTTPError, ValueError)):
+            raise AccountsFormatError(
+                FORMAT_CHANGED, "Life-insurance document could not be read"
+            ) from result
+        if isinstance(result, BaseException):
+            raise result
+
+    parsed = [slot[position] for slot, position in slots]
+    operations = [item for item in parsed if item is not None]
+    downloaded_count = len(downloads)
+    log.info(
+        "BoursoBank life-insurance history: %d operation(s) read (%d downloaded, %d cached, %d page(s))",
+        len(operations),
+        downloaded_count,
+        len(operations) - downloaded_count,
+        pages,
+    )
+    return fingerprint_life_operations(operations)
+
+
+async def _read_life_operations(
+    client: httpx.AsyncClient, entry: dict[str, Any], account_id: str, *, today: date | None = None, since: date | None = None
 ) -> None:
     try:
-        entry["transactions"] = await _fetch_security_notices(client, account_id, today=today)
-    except HTTPException:
-        raise
+        entry["transactions"] = await _fetch_life_operations(client, account_id, today=today, since=since)
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            raise
+        entry["transactionWarning"] = "TRANSACTIONS_UNAVAILABLE"
+        log.warning("BoursoBank documents history: TRANSACTIONS_UNAVAILABLE (%s)", exc.detail)
+    except AccountsFormatError as exc:
+        warning = (
+            "TRANSACTIONS_INCOMPLETE" if exc.code == INCOMPLETE else "TRANSACTIONS_UNAVAILABLE"
+        )
+        entry["transactionWarning"] = warning
+        log.warning("BoursoBank life-insurance history: %s (%s: %s)", warning, exc.code, exc)
+    except (httpx.HTTPError, ValueError) as exc:
+        entry["transactionWarning"] = "TRANSACTIONS_UNAVAILABLE"
+        log.warning(
+            "BoursoBank life-insurance history: TRANSACTIONS_UNAVAILABLE (%s)",
+            type(exc).__name__,
+        )
+
+
+async def _list_life_statements(
+    client: httpx.AsyncClient, account_id: str, today: date
+) -> list[tuple[date, str]]:
+    """Every situation statement of the contract, walked back window by window. The
+    whole range is listed each time: the points are only ever added, so none may
+    depend on an earlier sync."""
+    found: dict[date, str] = {}
+    seen_keys: set[str] = set()
+    pages = 0
+    for index, (from_date, to_date) in enumerate(life_statement_windows(today)):
+        before = len(found)
+        response = await client.get(
+            _life_documents_url(account_id, from_date, to_date, (LIFE_STATEMENT_TYPE,)),
+            follow_redirects=False,
+        )
+        _check_notice_response(response)
+        if response.status_code != 200:
+            raise AccountsFormatError(
+                FORMAT_CHANGED, f"Life-insurance list answered HTTP {response.status_code}"
+            )
+        rows, next_url = parse_life_document_list(response.text)
+        while True:
+            for row in rows:
+                day = life_statement_date(row["title"])
+                if day is not None and day < today and is_life_statement_link(row["href"]):
+                    found.setdefault(day, row["href"])
+            if not next_url:
+                break
+            key = _notice_continuation_key(next_url)
+            pages += 1
+            if key in seen_keys or pages > MAX_NOTICE_PAGES:
+                raise AccountsFormatError(INCOMPLETE, "Life-insurance pagination did not end")
+            seen_keys.add(key)
+            rows, next_url = parse_life_document_list(
+                await _fetch_continuation_html(client, next_url)
+            )
+        if len(found) == before and index >= RECENT_WINDOWS:
+            break
+    return sorted(found.items())
+
+
+async def _read_life_statements(
+    client: httpx.AsyncClient, entry: dict[str, Any], account_id: str, *, today: date | None = None
+) -> None:
+    """Optional past values: a failure leaves the account and its operations as they are."""
+    today = today or date.today()
+    walked = _STATEMENT_WALKS.get(account_id)
+    if walked is not None and (today - walked[0]).days < STATEMENT_WALK_DAYS:
+        entry["balanceHistory"] = walked[1]
+        return
+    cache = _account_cache(_STATEMENT_CACHE, account_id)
+    points: list[dict[str, Any]] = []
+    rejected = 0
+    try:
+        for day, href in await _list_life_statements(client, account_id, today):
+            point = cache.get(day)
+            if point is None:
+                response = await client.get(href, follow_redirects=False)
+                _check_notice_response(response)
+                if response.status_code != 200 or len(response.content) > 10_000_000:
+                    raise AccountsFormatError(FORMAT_CHANGED, "Statement could not be downloaded")
+                try:
+                    point = parse_life_statement(response.content)
+                except AccountsFormatError as exc:
+                    log.warning("BoursoBank life-insurance statement rejected (%s: %s)", exc.code, exc)
+                    rejected += 1
+                    continue
+                if point["date"] != day.isoformat():
+                    rejected += 1
+                    continue
+                cache[day] = point
+            points.append(point)
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            raise
+        log.warning("BoursoBank life-insurance statements: unavailable (%s)", exc.detail)
+        return
+    except (AccountsFormatError, httpx.HTTPError, ValueError) as exc:
+        log.warning("BoursoBank life-insurance statements: unavailable (%s)", type(exc).__name__)
+        return
+    # Set at the end only: the backend asks no more once it holds past days.
+    entry["balanceHistory"] = points
+    _account_cache(_STATEMENT_WALKS, account_id)  # evicts when full
+    _STATEMENT_WALKS[account_id] = (today, points)
+    log.info(
+        "BoursoBank life-insurance statements: %d read, %d rejected", len(points), rejected
+    )
+
+
+async def _read_security_notices(
+    client: httpx.AsyncClient, entry: dict[str, Any], account_id: str, *, today: date | None = None, since: date | None = None
+) -> None:
+    try:
+        entry["transactions"] = await _fetch_security_notices(client, account_id, today=today, since=since)
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            raise
+        entry["transactionWarning"] = "TRANSACTIONS_UNAVAILABLE"
+        log.warning("BoursoBank documents history: TRANSACTIONS_UNAVAILABLE (%s)", exc.detail)
     except AccountsFormatError as exc:
         warning = (
             "TRANSACTIONS_INCOMPLETE" if exc.code == INCOMPLETE else "TRANSACTIONS_UNAVAILABLE"
@@ -1057,10 +1339,12 @@ async def _collect_accounts(
     *,
     today: date | None = None,
     skipped: list[SkippedAccount] | None = None,
+    known: dict[str, KnownAccount] | None = None,
 ) -> list[AccountPayload]:
     """The accounts to sync; what the dashboard lists but this sync leaves out goes to `skipped`."""
     if skipped is None:
         skipped = []
+    known = known or {}
     loop = asyncio.get_running_loop()
     deadline = loop.time() + ACCOUNTS_HISTORY_DEADLINE_SECONDS
     home = await _home(client)
@@ -1084,6 +1368,7 @@ async def _collect_accounts(
     payloads: list[dict[str, Any]] = []
     history_pending: list[tuple[dict[str, Any], str]] = []
     notices_pending: list[tuple[dict[str, Any], str]] = []
+    life_pending: list[tuple[dict[str, Any], str]] = []
     unreadable = 0
     for account in accounts:
         entry: dict[str, Any] = {
@@ -1121,6 +1406,8 @@ async def _collect_accounts(
             entry["valuationLineCount"] = portfolio.get("valuationLineCount")
             if account["type"] in ("PEA", "COMPTE_TITRES"):
                 notices_pending.append((entry, account["id"]))
+            elif account["type"] == "ASSURANCE_VIE":
+                life_pending.append((entry, account["id"]))
         else:
             # Current accounts and every livret have a /mouvements history and a
             # RIB page; keying this on the section rather than a
@@ -1145,7 +1432,9 @@ async def _collect_accounts(
         if not deadline_reached and loop.time() < deadline:
             try:
                 async with asyncio.timeout_at(deadline):
-                    await _read_history(client, entry, href, today=today)
+                    await _read_history(
+                        client, entry, href, today=today, known=known.get(entry["externalId"])
+                    )
                 continue
             except TimeoutError:
                 pass
@@ -1156,13 +1445,36 @@ async def _collect_accounts(
         if not deadline_reached and loop.time() < deadline:
             try:
                 async with asyncio.timeout_at(deadline):
-                    await _read_security_notices(client, entry, account_id, today=today)
+                    since = known.get(entry["externalId"], KnownAccount()).transactionsSince
+                    await _read_security_notices(client, entry, account_id, today=today, since=since)
                 continue
             except TimeoutError:
                 pass
         deadline_reached = True
         entry["transactionWarning"] = "TRANSACTIONS_UNAVAILABLE"
         unread += 1
+    for entry, account_id in life_pending:
+        if not deadline_reached and loop.time() < deadline:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    since = known.get(entry["externalId"], KnownAccount()).transactionsSince
+                    await _read_life_operations(client, entry, account_id, today=today, since=since)
+                continue
+            except TimeoutError:
+                pass
+        deadline_reached = True
+        entry["transactionWarning"] = "TRANSACTIONS_UNAVAILABLE"
+        unread += 1
+    for entry, account_id in life_pending:
+        if known.get(entry["externalId"], KnownAccount()).hasBalanceHistory:
+            continue
+        if deadline_reached or loop.time() >= deadline:
+            break
+        try:
+            async with asyncio.timeout_at(deadline):
+                await _read_life_statements(client, entry, account_id, today=today)
+        except TimeoutError:
+            break
     if unread:
         log.warning(
             "BoursoBank transaction history: deadline reached, %d account(s) without history",
@@ -1278,7 +1590,7 @@ async def accounts(req: AccountsRequest) -> AccountsResponse:
         # -- one leaked connection pool per bad request.
         restore_cookies(client, req.sessionState)
         skipped: list[SkippedAccount] = []
-        collected = await _collect_accounts(client, skipped=skipped)
+        collected = await _collect_accounts(client, skipped=skipped, known=req.known)
         return AccountsResponse(accounts=collected, skipped=skipped)
     except AccountsFormatError as exc:
         log.warning("BoursoBank accounts payload rejected (code=%s): %s", exc.code, exc)

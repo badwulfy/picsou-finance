@@ -24,9 +24,14 @@ from main import (
 )
 from transaction_notices import (
     HISTORY_WINDOW_DAYS,
+    fingerprint_life_operations,
     fingerprint_notices,
     history_windows,
+    life_history_windows,
+    is_life_amendment_link,
     is_notice_document_link,
+    parse_life_document_lines,
+    parse_life_document_list,
     parse_notice_list,
     parse_notice_lines,
     parse_transaction_notice,
@@ -155,14 +160,17 @@ class NoticeListTest(TestCase):
     def test_an_empty_table_is_a_complete_empty_page(self):
         self.assertEqual(parse_notice_list(EMPTY_DOCUMENTS_HTML), ([], None))
 
-    def test_a_row_without_its_link_is_refused_and_a_tableless_empty_window_is_empty(self):
+    def test_a_row_without_its_link_is_refused_and_only_the_search_page_is_empty(self):
         with self.assertRaisesRegex(Exception, "omitted its document link"):
             parse_notice_list(
                 '<table data-documents-list><tbody><tr class="table__line ">'
                 '<td class="documents__name">Avis d\'opérés</td>'
                 '<td class="documents__date">10/03/2026</td></tr></tbody></table>'
             )
-        self.assertEqual(parse_notice_list("<html><body>no document</body></html>"), ([], None))
+        search = '<form><input name="FiltersTradingAccountDocumentsType[fromDate]"></form>'
+        self.assertEqual(parse_notice_list(search), ([], None))
+        with self.assertRaisesRegex(Exception, "not the documents search"):
+            parse_notice_list("<html>temporary error</html>")
         with self.assertRaisesRegex(Exception, "date window was refused"):
             parse_notice_list("<html>Votre intervalle de recherche est trop étendu.</html>")
 
@@ -180,6 +188,23 @@ class NoticeListTest(TestCase):
         self.assertIn("FAM_AO", url)
         self.assertIn("FAM_PEA", url)
         self.assertIn("accountsKeys", url)
+
+    def test_a_life_payment_identifier_matches_the_native_sidecar(self):
+        operation = parse_life_document_lines(
+            [
+                "Versement libre",
+                " Date d'effet: 15 mars 2019",
+                " Montant brut versé: 1 010,00 Euros",
+                " Montant net investi: 1 000,00 Euros",
+            ]
+        )
+        self.assertEqual(operation["amount"], Decimal("1000.00"))
+        self.assertEqual(fingerprint_life_operations([operation])[0]["externalId"], "av_e39e4d4b122fcd22a2ce0e70812e04ed")
+
+    def test_life_insurance_history_reaches_back_to_2010(self):
+        windows = life_history_windows(date(2026, 12, 28))
+        self.assertEqual(windows[0][0], date(2010, 1, 1))
+        self.assertEqual(windows[-1][1], date(2026, 12, 28))
 
     def test_only_the_notice_document_path_on_boursobank_hosts_is_accepted(self):
         self.assertTrue(is_notice_document_link(NOTICE_HREF))
@@ -290,7 +315,7 @@ class NoticeCacheTest(unittest.IsolatedAsyncioTestCase):
         _NOTICE_CACHE.clear()
         today = date(2026, 12, 27)
         first_from = history_windows(today)[0][0].strftime("%d/%m/%Y")
-        recent_from = (date(2026, 3, 10) - timedelta(days=7)).strftime("%d/%m/%Y")
+        recent_from = (today - timedelta(days=699)).strftime("%d/%m/%Y")
         pdf_requests = []
         list_requests = []
 
@@ -316,7 +341,9 @@ class NoticeCacheTest(unittest.IsolatedAsyncioTestCase):
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             first = await _fetch_security_notices(client, "c" * 32, today=today)
             first_list_count = len(list_requests)
-            second = await _fetch_security_notices(client, "c" * 32, today=today)
+            second = await _fetch_security_notices(
+                client, "c" * 32, today=today, since=date(2026, 3, 3)
+            )
 
         self.assertEqual(len(first), 1)
         self.assertEqual(first, second)
@@ -352,3 +379,46 @@ class NoticeCacheTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(notices), 2)
         self.assertEqual(len(pdf_requests), 2)
+
+
+class LifeInsuranceDocumentTest(TestCase):
+    def test_a_payment_amendment_becomes_a_deposit(self):
+        lines = [
+            "O B J E T : Versement complémentaire",
+            "Date d'effet: 15 mars 2019",
+            "Montant brut versé: 1 000,00 Euros",
+            "Montant net investi: 1 000,00 Euros",
+        ]
+        operation = parse_life_document_lines(lines)
+        self.assertIsNotNone(operation)
+        self.assertEqual(operation["date"], "2019-03-15")
+        self.assertEqual(operation["amount"], Decimal("1000.00"))
+        self.assertEqual(operation["txType"], "DEPOSIT")
+        self.assertTrue(
+            fingerprint_life_operations([operation])[0]["externalId"].startswith("av_")
+        )
+
+    def test_an_arbitrage_is_ignored(self):
+        self.assertIsNone(
+            parse_life_document_lines(
+                ["O B J E T : Arbitrage", "Arbitrage d'un montant de 2 000,00 Euros"]
+            )
+        )
+
+    def test_a_non_payment_life_document_is_skipped(self):
+        self.assertIsNone(parse_life_document_lines(["O B J E T : Distribution de dividendes"]))
+
+    def test_life_document_list_keeps_only_amendment_links(self):
+        html = """<table data-documents-list><tbody>
+        <tr class="table__line "><td><a title="Versement Libre (nouvelle fenêtre)"
+        href="https://api.boursobank.com/services/api/files/lifeinsurance-document-amendment.phtml?operationId=1&amp;contractId=2">Versement Libre</a></td>
+        <td class="documents__date">20/03/2019</td></tr>
+        <tr class="table__line "><td><a title="Relevé" href="https://api.boursobank.com/services/api/files/lifeinsurance-document.phtml?docType=status">Relevé</a></td>
+        <td class="documents__date">20/03/2019</td></tr>
+        </tbody></table>"""
+        rows, next_url = parse_life_document_list(html)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["title"], "Versement Libre")
+        self.assertIsNone(next_url)
+        self.assertTrue(is_life_amendment_link(rows[0]["href"]))
+        self.assertFalse(is_life_amendment_link("https://evil.example/x"))

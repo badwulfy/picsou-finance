@@ -148,6 +148,8 @@ def default_handler(
             )
         if path == "/documents/bourse/":
             return httpx.Response(200, text=EMPTY_DOCUMENTS_HTML)
+        if path == "/documents/assurance-vie/":
+            return httpx.Response(200, text=EMPTY_DOCUMENTS_HTML)
         if path == "/services/api/files/transaction-notice-document.phtml":
             return httpx.Response(200, content=NOTICE_PDF, headers={"content-type": "application/pdf"})
         # No instrument-quote call: the trading board ships the ISIN itself, so

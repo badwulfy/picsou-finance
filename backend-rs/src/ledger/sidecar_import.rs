@@ -170,6 +170,12 @@ pub async fn import(
         if let Some(hinted) = hinted_category(provider, data.kind.as_deref(), ctx) {
             row.category_id = Some(hinted);
         }
+        // A payment into a BoursoBank life-insurance contract (the sidecar's `av_` rows, read
+        // from its documents) is money the member put in, not spending or income to budget.
+        if provider == SidecarProvider::Bourso && external_id.starts_with("av_") {
+            row.tx_type = Some(TransactionType::Deposit);
+            row.budget_neutral = true;
+        }
         // A tax LPB withholds is a fee, not a cash leg: transfer pairing, which only retypes
         // deposits and withdrawals, never turns it into a transfer (its category stays). The
         // expense views still count it.

@@ -7,7 +7,7 @@ FROM ${SIDECAR_BASE}
 
 RUN groupadd -r bourso && useradd -r -g bourso bourso
 
-COPY main.py virtual_pad.py accounts_parser.py transaction_notices.py ./
+COPY main.py virtual_pad.py accounts_parser.py transaction_notices.py life_statements.py ./
 
 USER bourso
 EXPOSE 8001

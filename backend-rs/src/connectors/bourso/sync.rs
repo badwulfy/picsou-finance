@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::db::DbHandle;
 use async_trait::async_trait;
-use chrono::{DateTime, Months, NaiveDate, TimeDelta, Utc};
+use chrono::{DateTime, Days, Months, NaiveDate, TimeDelta, Utc};
 use regex::Regex;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,7 @@ use crate::ledger::model::{
 use crate::ledger::prices::PriceNeeds;
 use crate::ledger::providers::BOURSO as PROVIDER;
 use crate::ledger::sidecar::{SidecarBank, SidecarErrorCode, SidecarTransaction, SourceSyncResult};
+use crate::ledger::snapshots::NewSnapshot;
 use crate::ledger::sync_values::{
     clean, error_code, limit, lines_close, money_close, sum_complete, weighted_average,
 };
@@ -47,8 +48,9 @@ const MAX_TICKER_LENGTH: usize = 30;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(45);
 /// An app push waits on a human unlocking their phone; the sidecar caps that wait at 120 s.
 const VALIDATION_TIMEOUT: Duration = Duration::from_secs(150);
-/// One home fetch, one dashboard fetch, and one trading call per securities account.
-const ACCOUNTS_TIMEOUT: Duration = Duration::from_secs(90);
+/// One home fetch, one dashboard fetch, one trading call per securities account, then the
+/// histories and their documents, which the sidecar cuts off after 150 s.
+const ACCOUNTS_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_SKIPPED: usize = 100;
 /// How long the credentials typed at /initiate wait for the app push to be approved.
 const PENDING_TTL: TimeDelta = TimeDelta::seconds(600);
@@ -123,6 +125,18 @@ struct AccountData {
     transaction_warning: Option<String>,
     /// Line-valued accounts only: the rows the sidecar reconciled, euro-fund rows included.
     valuation_line_count: Option<i32>,
+    /// Life contracts only: past days read from their situation statements.
+    #[serde(default)]
+    balance_history: Option<Vec<BalancePoint>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BalancePoint {
+    date: Option<NaiveDate>,
+    balance_eur: Option<Decimal>,
+    /// Premiums still in the contract that day, when the statement prints them.
+    invested_eur: Option<Decimal>,
 }
 
 /// One sidecar transaction, cash or securities. The securities-only fields are absent on cash
@@ -215,6 +229,9 @@ pub struct Snapshot {
 }
 
 pub struct PreparedAccount {
+    history: Vec<(NaiveDate, Decimal, Decimal)>,
+    /// The day the sidecar was asked to read the transactions from; None is a full read.
+    read_since: Option<NaiveDate>,
     external_id: String,
     name: String,
     account_type: AccountType,
@@ -256,6 +273,100 @@ struct PreparedPosition {
     pnl_eur: Option<Decimal>,
 }
 
+/// A movement or document dated this long before the latest stored one is read again.
+const OVERLAP_DAYS: u64 = 14;
+/// A savings book whose stored movements reach this far back has had its five years imported.
+const BACKFILLED_AFTER_DAYS: u64 = 400;
+
+/// What is already stored of one account, so the sidecar asks BoursoBank for the rest only.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct KnownAccount {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transactions_since: Option<NaiveDate>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    has_iban: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    has_balance_history: bool,
+}
+
+/// By external id, for the member's accounts this connector wrote. An account or a history
+/// left out is read in full.
+async fn known_history(
+    state: &AppState,
+    member_id: i64,
+) -> sqlx::Result<BTreeMap<String, KnownAccount>> {
+    let mut known = BTreeMap::new();
+    let today = state.clock.today();
+    for account in accounts::find_all_by_member_and_provider(&state.db, member_id, PROVIDER).await?
+    {
+        let Some(external_id) = account.external_account_id.clone() else {
+            continue;
+        };
+        // Only this connector's own rows say what it has read.
+        let days: Vec<NaiveDate> =
+            transactions::find_synced_by_account(&state.db, account.id, None)
+                .await?
+                .into_iter()
+                .filter(|row| {
+                    let starts = |id: &Option<String>, prefix: &str| {
+                        id.as_deref().is_some_and(|id| id.starts_with(prefix))
+                    };
+                    match account.account_type {
+                        AccountType::Pea | AccountType::CompteTitres => {
+                            starts(&row.external_id, "nb_")
+                        }
+                        AccountType::AssuranceVie => {
+                            starts(&row.external_id, "av_")
+                                || starts(&row.external_transaction_id, "bourso:av_")
+                        }
+                        _ => starts(&row.external_transaction_id, "bourso:"),
+                    }
+                })
+                .map(|row| row.date)
+                .collect();
+        // A savings book synced before the five-year import only holds a few months.
+        let backfilled = match account.account_type {
+            AccountType::Savings
+            | AccountType::Lep
+            | AccountType::LivretA
+            | AccountType::Ldds
+            | AccountType::LivretJeune
+            | AccountType::Pel
+            | AccountType::Cel => days.iter().min().is_some_and(|first| {
+                today
+                    .checked_sub_days(Days::new(BACKFILLED_AFTER_DAYS))
+                    .is_some_and(|limit| *first <= limit)
+            }),
+            _ => true,
+        };
+        let transactions_since = days
+            .iter()
+            .max()
+            .filter(|_| backfilled)
+            .and_then(|last| last.checked_sub_days(Days::new(OVERLAP_DAYS)));
+        // A contract's statements are read until a day before its first sync is stored.
+        let has_balance_history = account.account_type == AccountType::AssuranceVie
+            && snapshots::find_latest_on_or_before(
+                &state.db,
+                account.id,
+                account.created_at.date_naive().pred_opt().unwrap_or(today),
+                None,
+            )
+            .await?
+            .is_some();
+        known.insert(
+            external_id,
+            KnownAccount {
+                transactions_since,
+                has_iban: account.iban.is_some_and(|iban| !iban.trim().is_empty()),
+                has_balance_history,
+            },
+        );
+    }
+    Ok(known)
+}
+
 fn client(state: &AppState) -> SidecarClient {
     SidecarClient::new(state, BANK, SidecarErrorCode::AuthAttemptExpired)
 }
@@ -271,17 +382,18 @@ impl SyncStrategy for Strategy {
     type Prepared = Snapshot;
 
     async fn fetch(&self, state: &AppState, job: &SyncJob) -> JobResult<Snapshot> {
+        let known = known_history(state, job.member_id).await?;
         let fetched = match job
-            .read_snapshot(state, || fetch_accounts(state, &job.plain_state))
+            .read_snapshot(state, || fetch_accounts(state, &job.plain_state, &known))
             .await
         {
             Ok(fetched) => fetched,
             Err(JobError::Sync(e)) if code_of(&e) == SidecarErrorCode::SessionExpired => {
-                reauthenticate_and_fetch(state, job).await?
+                reauthenticate_and_fetch(state, job, &known).await?
             }
             Err(e) => return Err(e),
         };
-        let snapshot = prepare_accounts(state, fetched).await?;
+        let snapshot = prepare_accounts(state, fetched, &known).await?;
         if snapshot
             .accounts
             .iter()
@@ -382,15 +494,19 @@ async fn sidecar_initiate(
         .await
 }
 
-async fn fetch_accounts(state: &AppState, session_state: &str) -> Result<Fetched, SyncError> {
+async fn fetch_accounts(
+    state: &AppState,
+    session_state: &str,
+    known: &BTreeMap<String, KnownAccount>,
+) -> Result<Fetched, SyncError> {
+    let mut body = json!({ "sessionState": session_state });
+    if !known.is_empty() {
+        body["known"] = json!(known);
+    }
     let client = client(state);
     let message = "Could not fetch BoursoBank accounts";
     let response = client
-        .post_raw(
-            "/accounts",
-            &json!({ "sessionState": session_state }),
-            ACCOUNTS_TIMEOUT,
-        )
+        .post_raw("/accounts", &body, ACCOUNTS_TIMEOUT)
         .await
         .map_err(|e| client.map_call_error(message, e))?;
     if !response.is_success() {
@@ -646,7 +762,11 @@ fn expired(message: &str) -> SyncError {
 
 /// The stored session expired: logs in again with the stored credentials, once, and fetches with
 /// the fresh session. A login that asks for the app push cannot run unattended.
-async fn reauthenticate_and_fetch(state: &AppState, job: &SyncJob) -> JobResult<Fetched> {
+async fn reauthenticate_and_fetch(
+    state: &AppState,
+    job: &SyncJob,
+    known: &BTreeMap<String, KnownAccount>,
+) -> JobResult<Fetched> {
     let current = {
         let mut tx = state.db.begin().await?;
         let found = session::find_by_id_for_update(&mut tx, job.session_id, job.member_id).await?;
@@ -688,7 +808,7 @@ async fn reauthenticate_and_fetch(state: &AppState, job: &SyncJob) -> JobResult<
             )
         })?;
     template().save_renewal(state, job, &new_state).await?;
-    Ok(fetch_accounts(state, &new_state).await?)
+    Ok(fetch_accounts(state, &new_state, known).await?)
 }
 
 async fn clear_stored_credentials(state: &AppState, job: &SyncJob) -> Result<(), JobError> {
@@ -722,7 +842,11 @@ fn is_line_valued(account_type: AccountType) -> bool {
 /// overwrites a correct portfolio. A snapshot whose only account is an unreadable one is
 /// complete: that account keeps its values. The sidecar refuses a dashboard without an own account, so
 /// only third-party ones mean a misread.
-async fn prepare_accounts(state: &AppState, fetched: Fetched) -> Result<Snapshot, SyncError> {
+async fn prepare_accounts(
+    state: &AppState,
+    fetched: Fetched,
+    known: &BTreeMap<String, KnownAccount>,
+) -> Result<Snapshot, SyncError> {
     let skipped = prepare_skipped(fetched.skipped)?;
     if fetched.accounts.is_empty() && !skipped.iter().any(|s| s.kind.is_unreadable()) {
         return Err(incomplete("BoursoBank returned no account"));
@@ -825,7 +949,12 @@ async fn prepare_accounts(state: &AppState, fetched: Fetched) -> Result<Snapshot
                 Vec::new(),
             )
         };
+        let history = prepare_history(account_type, account.balance_history.unwrap_or_default())?;
         prepared.push(PreparedAccount {
+            history,
+            read_since: known
+                .get(&external_id)
+                .and_then(|account| account.transactions_since),
             external_id,
             name: limit(account.name.as_deref(), 100, "BoursoBank account"),
             account_type,
@@ -842,6 +971,32 @@ async fn prepare_accounts(state: &AppState, fetched: Fetched) -> Result<Snapshot
         accounts: prepared,
         skipped,
     })
+}
+
+/// A past day's (date, balance, invested amount). Without a cost the statement does not print,
+/// the day shows the balance as its cost: no gain it cannot prove.
+fn prepare_history(
+    account_type: AccountType,
+    points: Vec<BalancePoint>,
+) -> Result<Vec<(NaiveDate, Decimal, Decimal)>, SyncError> {
+    let refused = || invalid("BoursoBank returned an invalid balance history");
+    if !points.is_empty() && account_type != AccountType::AssuranceVie {
+        return Err(refused());
+    }
+    let mut days = HashSet::new();
+    points
+        .into_iter()
+        .map(|point| {
+            let (Some(date), Some(balance)) = (point.date, point.balance_eur) else {
+                return Err(refused());
+            };
+            let invested = point.invested_eur.unwrap_or(balance);
+            if !days.insert(date) || balance.is_sign_negative() || invested.is_sign_negative() {
+                return Err(refused());
+            }
+            Ok((date, balance, invested))
+        })
+        .collect()
 }
 
 fn prepare_skipped(raw: Vec<Option<SkippedData>>) -> Result<Vec<SkippedAccount>, SyncError> {
@@ -1311,6 +1466,7 @@ async fn sync_securities_transactions(
     conn: &mut DbHandle<'_>,
     account: &Account,
     rows: &[PreparedSecuritiesTransaction],
+    read_since: Option<NaiveDate>,
     today: NaiveDate,
     now: DateTime<Utc>,
 ) -> JobResult<()> {
@@ -1322,6 +1478,8 @@ async fn sync_securities_transactions(
         .map(|transaction| transaction.date)
         .min()
         .unwrap_or(today);
+    // A partial read says nothing about the days it did not ask for.
+    let from = read_since.map_or(from, |since| from.max(since));
     let mut order: Vec<&str> = Vec::new();
     let mut reported: HashMap<&str, &PreparedSecuritiesTransaction> = HashMap::new();
     for tx in rows {
@@ -1531,6 +1689,7 @@ async fn upsert_account(
         &mut *conn,
         &account,
         &data.securities_transactions,
+        data.read_since,
         today,
         now,
     )
@@ -1573,6 +1732,20 @@ async fn upsert_account(
             };
             valuation::upsert_snapshot(&mut *conn, &ctx, &account, data.balance_eur, today).await?;
         }
+    }
+    // Only added where the day has no point: a statement never replaces what is stored.
+    let past: Vec<NewSnapshot> = data
+        .history
+        .iter()
+        .filter(|(date, ..)| *date < today)
+        .map(|&(date, balance, invested)| NewSnapshot::derived(account.id, date, balance, invested))
+        .collect();
+    let added = snapshots::insert_if_absent_batch(conn, &past, now).await?;
+    if added > 0 {
+        tracing::info!(
+            "BoursoBank filled {added} past valuation(s) on account {}",
+            account.id
+        );
     }
     Ok(())
 }

@@ -46,13 +46,11 @@ be read.
    and leaves stored history untouched on an empty response or a
    `transactionWarning`. Daily prices are backfilled before commit and the
    existing after-commit sweep replays the ledger into past snapshots.
-6. The sidecar caches parsed notices in memory per account and list row
-   (`date|title`), bounded to 64 accounts. After the first full five-year scan,
-   it only re-reads from seven days before the latest cached notice to today,
-   so an unchanged history costs one list request and no PDF download; a
-   process restart scans and downloads once. No document content, account
-   identifier or token is logged or stored. Tests use generated synthetic PDFs
-   and HTML only.
+6. The sidecar caches each parsed notice in memory per account and list row
+   (`date|title`), bounded to 64 accounts, and the backend sends what it already
+   stores so that older notices are not downloaded again, even after a restart.
+   No document content, title, account identifier or token is logged or stored.
+   Tests use generated synthetic PDFs and HTML only.
 
 ## Alternatives considered
 
@@ -83,8 +81,8 @@ be read.
 - A BoursoBank layout change fails closed with `TRANSACTIONS_UNAVAILABLE` until
   the parser is updated; the live sale layout and any other operation kinds are
   not yet verified against a real account.
-- Full notice reads download every PDF on each sync. They share the existing
-  accounts history deadline, so an unusually large history can report
-  `TRANSACTIONS_UNAVAILABLE` for that sync rather than lose balances.
+- A first read downloads every notice. It shares the accounts history deadline,
+  so an unusually large history can report `TRANSACTIONS_UNAVAILABLE` until
+  later syncs, which resume from the cache, have read it all.
 - This ADR amends point 6 of the 2026-08-11 BoursoBank ADR for securities
   transaction notices only; loans remain out of scope.
