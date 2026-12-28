@@ -3386,3 +3386,37 @@ fn bourso_parsers_report_errors_instead_of_panicking_on_decimal_overflow() {
     // money_close with opposite extremes must return false without panicking.
     assert!(!money_close(Decimal::MAX, -Decimal::MAX));
 }
+
+#[tokio::test]
+async fn savings_accounts_keep_movements_older_than_the_ninety_days_of_a_current_account() {
+    let server = MockServer::start().await;
+    mount_standard_accounts(&server, DASHBOARD_HTML, default_trading_summary()).await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"/mouvements$"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(MOVEMENTS_HTML.replace("2 octobre 2026", "2 octobre 2024")),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let response = bourso_for_server(&server)
+        .call(
+            Method::POST,
+            "/accounts",
+            Some(json!({ "sessionState": valid_session_state("127.0.0.1") })),
+        )
+        .await
+        .unwrap();
+    let movements = |kind: &str| {
+        response["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|account| account["type"] == json!(kind))
+            .and_then(|account| account["transactions"].as_array())
+            .map(Vec::len)
+    };
+    assert_eq!(movements("CHECKING"), Some(0));
+    assert_eq!(movements("LDDS"), Some(2));
+}

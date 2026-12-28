@@ -56,6 +56,8 @@ pub const APP_VALIDATION_TIMEOUT_SECONDS: u64 = 120;
 pub const APP_VALIDATION_POLL_SECONDS: u64 = 2;
 pub const REQUEST_TIMEOUT_SECONDS: u64 = 30;
 pub const MAX_MOVEMENT_PAGES: usize = 20;
+/// Current accounts keep 90 days; savings accounts are backfilled over five years.
+const SAVINGS_HISTORY_DAYS: i64 = 5 * 365 + 1;
 pub const ACCOUNTS_HISTORY_DEADLINE_SECONDS: u64 = 60;
 pub const MAX_PENDING: usize = 16;
 const MAX_REDIRECTS: usize = 10;
@@ -1505,10 +1507,21 @@ impl NativeBourso {
         account_href: &str,
         today: Option<NaiveDate>,
     ) -> Result<(Vec<MovementTransaction>, bool), String> {
+        self.fetch_operations_with_days(session, account_href, today, 90)
+            .await
+    }
+
+    async fn fetch_operations_with_days(
+        &self,
+        session: &SessionClient,
+        account_href: &str,
+        today: Option<NaiveDate>,
+        days: i64,
+    ) -> Result<(Vec<MovementTransaction>, bool), String> {
         let today = today
             .or(self.config.today_override)
             .unwrap_or_else(|| civil_today(SystemClock.now(), self.config.zone));
-        let from_date = today - TimeDelta::days(90);
+        let from_date = today - TimeDelta::days(days);
 
         let account_url =
             same_origin_url(account_href, &self.config.base_url, &self.config.base_url)?;
@@ -1591,7 +1604,24 @@ impl NativeBourso {
             // Fixed code only: the URL and the page carry the account id and the IBAN.
             _ => tracing::warn!("BoursoBank IBAN: IBAN_UNAVAILABLE"),
         }
-        match self.fetch_operations(session, href, None).await {
+        let days = if matches!(
+            entry.account_type,
+            AccountKind::Savings
+                | AccountKind::Lep
+                | AccountKind::LivretA
+                | AccountKind::Ldds
+                | AccountKind::LivretJeune
+                | AccountKind::Pel
+                | AccountKind::Cel
+        ) {
+            SAVINGS_HISTORY_DAYS
+        } else {
+            90
+        };
+        match self
+            .fetch_operations_with_days(session, href, None, days)
+            .await
+        {
             Ok((txs, truncated)) => {
                 entry.transactions = txs;
                 if truncated {

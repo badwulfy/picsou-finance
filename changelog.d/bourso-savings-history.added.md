@@ -1,0 +1,1 @@
+- **BoursoBank savings accounts import five years of movements** instead of ninety days, so their history and curve go much further back.

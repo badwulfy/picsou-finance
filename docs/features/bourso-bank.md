@@ -32,7 +32,7 @@ why.
 | Imported | Not imported |
 |---|---|
 | Current accounts → `CHECKING`, with 90 days of transactions | Loans (`data-summary-loan`), insurance, `Bourso Protect` (`data-summary-insurance` / `data-summary-assurance`), accounts held for a minor (`data-summary-child`, "Comptes de mes enfants") |
-| Livrets → `LIVRET_A`, `LDDS`, `LEP`, `LIVRET_JEUNE`, `PEL`, `CEL`, else `SAVINGS`, with 90 days of transactions | Accounts BoursoBank aggregates from **other banks** |
+| Livrets → `LIVRET_A`, `LDDS`, `LEP`, `LIVRET_JEUNE`, `PEL`, `CEL`, else `SAVINGS`, with five years of transactions | Accounts BoursoBank aggregates from **other banks** |
 | PEA, PEA-PME → `PEA` | Securities-account transactions |
 | Compte-titres → `COMPTE_TITRES`, with positions | Orders, statements |
 | Assurance-vie → `ASSURANCE_VIE`, unit-linked supports as positions, euro fund as cash | |
@@ -56,9 +56,12 @@ skipped — and *counted*, logged and listed in the Sync tab (see
 [Skipped accounts](#skipped-accounts)), because a connector that quietly drops
 accounts is indistinguishable from one that is broken.
 
-**Current-account and livret transactions** are fetched from each dashboard
-card's own `/mouvements` page, for the last 90 days, and its IBAN from the RIB
-page at `/compte/<id>/rib`.
+**Current-account transactions** are fetched from each dashboard card's own
+`/mouvements` page for the last 90 days; **livrets and other savings accounts**
+use the same page over the **last five years**, so their ledger and reconstructed
+curve cover the full available savings history. The account's IBAN comes from
+the RIB page at `/compte/<id>/rib`. Assurance-vie contracts stay holdings-only:
+BoursoBank exposes no operation-history endpoint for them.
 Every synced current-account and livret card (the banking and savings sections)
 gets both; loan, insurance, children's and third-party cards are skipped earlier,
 by `parse_dashboard`, and get neither request. Within what is synced the gate is
