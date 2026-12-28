@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use http::{Method, StatusCode};
 use regex::Regex;
 use rust_decimal::Decimal;
@@ -1928,11 +1928,11 @@ impl NativeBourso {
             },
         ))
         .buffer_unordered(NOTICE_DOWNLOAD_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await;
+        // The first failure ends the read: nothing more is asked of a bank that refuses.
+        .try_collect::<Vec<_>>()
+        .await?;
         let mut read: HashMap<(String, usize), NoticeOperation> = HashMap::new();
-        for result in results {
-            let (key, position, notice) = result?;
+        for (key, position, notice) in results {
             read.insert((key, position), notice);
         }
         let notices: Vec<_> = slots

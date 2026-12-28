@@ -3601,6 +3601,12 @@ fn transaction_notice_parser_reads_a_synthetic_notice_and_refuses_other_shapes()
     assert!(parse_transaction_notice(b"<html>not a pdf</html>").is_err());
 
     assert!(parse_notice_list("<html>temporary error</html>").is_err());
+    assert!(
+        parse_notice_list(
+            r#"<input name="FiltersTradingAccountDocumentsType[x]">Intervalle de recherche est trop étendu."#
+        )
+        .is_err()
+    );
     let no_table = parse_notice_list(
         r#"<form><input name="FiltersTradingAccountDocumentsType[fromDate]"></form>"#,
     )

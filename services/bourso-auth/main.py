@@ -950,10 +950,19 @@ async def _fetch_security_notices(
     semaphore = asyncio.Semaphore(NOTICE_DOWNLOAD_CONCURRENCY)
 
     # Cached one by one: a read cut short by a failure or the deadline resumes.
+    failed = asyncio.Event()
+
     async def one(row: dict[str, str], slot: dict[int, Any], position: int) -> None:
         async with semaphore:
-            pdf = await _fetch_notice_pdf(client, row["href"])
-            slot[position] = parse_transaction_notice(pdf)
+            # The first failure ends the read: nothing more is asked of a bank that refuses.
+            if failed.is_set():
+                return
+            try:
+                pdf = await _fetch_notice_pdf(client, row["href"])
+                slot[position] = parse_transaction_notice(pdf)
+            except BaseException:
+                failed.set()
+                raise
 
     results = await asyncio.gather(
         *(one(*download) for download in downloads), return_exceptions=True

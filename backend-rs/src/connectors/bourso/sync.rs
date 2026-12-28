@@ -226,6 +226,8 @@ pub struct PreparedAccount {
     iban: Option<String>,
     transactions: Vec<SidecarTransaction>,
     securities_transactions: Vec<PreparedSecuritiesTransaction>,
+    /// The sidecar flagged its history as partial or unread.
+    read_in_part: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -339,6 +341,15 @@ impl SyncStrategy for Strategy {
             }
         }
         needs
+    }
+
+    fn partial_ledgers<'a>(&self, prepared: &'a Snapshot) -> Vec<&'a str> {
+        prepared
+            .accounts
+            .iter()
+            .filter(|account| account.read_in_part)
+            .map(|account| account.external_id.as_str())
+            .collect()
     }
 
     fn describe(&self, prepared: &Snapshot) -> String {
@@ -836,6 +847,7 @@ async fn prepare_accounts(state: &AppState, fetched: Fetched) -> Result<Snapshot
             iban: account.iban,
             transactions,
             securities_transactions,
+            read_in_part: account.transaction_warning.is_some(),
         });
     }
     Ok(Snapshot {

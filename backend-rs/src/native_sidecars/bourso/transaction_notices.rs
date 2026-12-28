@@ -128,7 +128,10 @@ pub fn parse_notice_list(html: &str) -> Result<(Vec<NoticeRow>, Option<String>),
     if !TABLE_RE.is_match(html) {
         // BoursoBank omits the table altogether when a date window holds no
         // document; an explicit range error still fails closed.
-        if html.contains("intervalle de recherche est trop") {
+        if html
+            .to_lowercase()
+            .contains("intervalle de recherche est trop")
+        {
             return Err(NoticeError::new(
                 FORMAT_CHANGED,
                 "Notice list date window was refused",

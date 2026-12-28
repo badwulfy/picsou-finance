@@ -1362,7 +1362,10 @@ async fn a_failing_history_sweep_never_fails_the_sidecar_sync() {
     );
     assert!(
         picsou::ledger::reconstruct::reconstruct_provider_accounts(
-            &app.state, member_id, "bourso_"
+            &app.state,
+            member_id,
+            "bourso_",
+            &[]
         )
         .await
         .is_err(),
@@ -1544,6 +1547,24 @@ async fn an_incomplete_notice_history_warning_leaves_the_stored_ledger_alone() {
         count(&app, "SELECT count(*) FROM \"transaction\"").await,
         1,
         "a failed notice read must not replace the complete stored history"
+    );
+}
+
+#[tokio::test]
+async fn a_ledger_read_in_part_draws_no_past_day() {
+    let mut account = checking("1000");
+    account["transactions"] = json!([{
+        "externalId": "partial-1",
+        "date": "2026-01-10",
+        "amount": -10,
+        "description": "PAIEMENT CARTE",
+    }]);
+    account["transactionWarning"] = json!("TRANSACTIONS_INCOMPLETE");
+    let (app, _, _, after, _sidecar) = synced(json!([account])).await;
+    assert_eq!(after["syncStatus"], "SUCCESS");
+    assert_eq!(
+        count(&app, "SELECT count(DISTINCT date) FROM balance_snapshot").await,
+        1
     );
 }
 

@@ -520,7 +520,10 @@ async fn a_failing_history_sweep_never_fails_the_sidecar_sync() {
     );
     assert!(
         picsou::ledger::reconstruct::reconstruct_provider_accounts(
-            &app.state, member_id, "bourso_"
+            &app.state,
+            member_id,
+            "bourso_",
+            &[]
         )
         .await
         .is_err(),

@@ -141,6 +141,12 @@ pub trait SyncStrategy: Send + Sync + 'static {
     /// Work after the commit that must not fail the import.
     async fn after_commit(&self, _state: &AppState, _job: &SyncJob, _prepared: &Self::Prepared) {}
 
+    /// External ids whose ledger this sync read only in part: the history reconstruction
+    /// leaves them alone, since it would draw their missing rows' days wrong for good.
+    fn partial_ledgers<'a>(&self, _prepared: &'a Self::Prepared) -> Vec<&'a str> {
+        Vec::new()
+    }
+
     /// A short count for the completion log line, such as "accounts=3".
     fn describe(&self, _prepared: &Self::Prepared) -> String {
         String::new()
@@ -715,6 +721,7 @@ impl<S: SyncStrategy> SyncTemplate<S> {
                         state,
                         job.member_id,
                         self.bank.id_prefix(),
+                        &self.strategy.partial_ledgers(&prepared),
                     )
                     .await
                 {

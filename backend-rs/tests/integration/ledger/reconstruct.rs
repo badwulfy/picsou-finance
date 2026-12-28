@@ -4086,7 +4086,7 @@ async fn the_sweeps_follow_the_allow_list_by_id_prefix_and_provider_never_by_lab
 
     // The Bourso job sweep reconstructs `bourso_` accounts and nothing else, whatever the label.
     assert_eq!(
-        reconstruct::reconstruct_provider_accounts(&app.state, member, "bourso_")
+        reconstruct::reconstruct_provider_accounts(&app.state, member, "bourso_", &[])
             .await
             .unwrap(),
         1

@@ -619,11 +619,12 @@ pub async fn reconstruct_provider_accounts(
     state: &AppState,
     member_id: i64,
     id_prefix: &str,
+    skip: &[&str],
 ) -> AppResult<usize> {
     // `requisition_id IS NULL` keeps Enable Banking rows out: their ids are opaque bank ids and
     // their `provider` holds the institution name.
-    let ids: Vec<i64> = crate::db::query_scalar(
-        "SELECT a.id FROM account a \
+    let rows: Vec<(i64, String)> = crate::db::query_as(
+        "SELECT a.id, a.external_account_id FROM account a \
          WHERE a.member_id = $1 AND a.deleted_at IS NULL AND a.is_manual = false \
            AND a.requisition_id IS NULL \
            AND substr(a.external_account_id, 1, length($2)) = $2",
@@ -632,6 +633,11 @@ pub async fn reconstruct_provider_accounts(
     .bind(id_prefix)
     .fetch_all(&mut state.db.pool_handle())
     .await?;
+    let ids: Vec<i64> = rows
+        .into_iter()
+        .filter(|(_, external_id)| !skip.contains(&external_id.as_str()))
+        .map(|(id, _)| id)
+        .collect();
     reconstruct_accounts(state, member_id, &ids).await
 }
 

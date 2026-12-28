@@ -65,8 +65,8 @@ be read.
 
 ### Import a partial history when one notice fails to parse
 - **Rejected**: a partial trade ledger would offset every earlier reconstructed
-  day and is worse than keeping the last complete window. The Sync tab
-  receives a fixed warning and the balances/holdings still refresh.
+  day and is worse than keeping the last complete window. The backend logs
+  a fixed warning and the balances/holdings still refresh.
 
 ### Trust the notice download identifier as the transaction identifier
 - **Rejected**: the token in `transaction-notice-document.phtml?id=...` changes

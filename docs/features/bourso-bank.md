@@ -614,13 +614,13 @@ Each document is a PDF notice for one executed order; the documents page at
   quantity, price, fees and the right amount sign, and rejects a response mixing
   a `transactionWarning` with transaction rows. Full history is reconciled by
   identifier (or by day/amount/label for an older row), updating rows in place so
-  manual categories survive, and removing rows no longer reported only when the
-  five-year history was read. An empty successful read leaves the stored history
+  manual categories survive, and removing rows no longer reported only from the
+  oldest reported notice onwards. An empty successful read leaves the stored history
   alone.
 - Before commit the sync backfills daily prices from each trade's first day;
   after commit the existing complete-ledger sweep replays the trade ledger into
   the account's past snapshots. A warning leaves the stored ledger and curve
-  untouched.
+  untouched, and no past day is drawn for that account during that sync.
 
 The notice shape was taken from one synthetic fixture matching the captured
 table and PDF structure; the sale layout and other notice kinds are guarded by
